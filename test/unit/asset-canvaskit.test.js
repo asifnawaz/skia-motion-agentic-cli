@@ -124,3 +124,33 @@ test('art drawn small is filtered through its mip levels: a 1 px checker at 0.3x
   }
   assert.ok(worst.off <= 16, `every pixel within 16 of mid grey (worst ${JSON.stringify(worst)}, ${shot.width}x${shot.height})`);
 });
+
+test('storyboard tiles match separate PNG frames for a replay of a packed asset', async () => {
+  const cwd = tmp('asset-storyboard-');
+  const file = join(cwd, 'badge.motion.json');
+  writeFileSync(file, JSON.stringify(badge));
+  const run = (...args) => execute(['asset', ...args], cwd);
+  const packed = (await run('pack', file, '--format=binary')).file;
+  const commands = '--commands=shine@0.1';
+  const sheet = await run('storyboard', packed, '--trace=0,100,250,450', '--columns=2', '--size=120x60', commands);
+  assert.deepEqual(sheet.tiles.map(({ t_ms, states }) => [t_ms, states.badge]), [
+    [0, 'idle'], [100, 'shine'], [250, 'shine'], [450, 'shine'],
+  ]);
+  const contact = await pixels(sheet.file);
+  assert.deepEqual([contact.width, contact.height], [sheet.width, sheet.height]);
+  const samples = [[0, 0], [14, 25], [20, 30], [20, 33], [52, 29], [115, 55]];
+  assert.notDeepEqual(contact.at(sheet.tiles[0].x + 14, sheet.tiles[0].y + 25),
+    contact.at(sheet.tiles[3].x + 14, sheet.tiles[3].y + 25), 'the animation really renders differently');
+  for (const tile of sheet.tiles) {
+    const single = await run('frame', packed, `--trace=${tile.t_ms}`, '--size=120x60', `--out=single-${tile.t_ms}.png`, commands);
+    const frame = await pixels(single.file);
+    assert.deepEqual(samples.map(([x, y]) => contact.at(x + tile.x, y + tile.y)),
+      samples.map(([x, y]) => frame.at(x, y)), `tile at ${tile.t_ms} ms matches separate render`);
+  }
+  assert.throws(() => run('storyboard', packed, '--trace=0,100,250,450'), /destination exists/);
+  assert.throws(() => run('storyboard', packed, '--trace=0:48:1'), /more than 48 frames/);
+  assert.throws(() => run('storyboard', packed, '--trace=0,50', '--size=2100x2200'), /exceeds 4096 pixels/);
+  assert.throws(() => run('storyboard', packed, '--out=test.svg'), /separate PNG/);
+  const automatic = await run('storyboard', packed, commands, '--out=automatic.png');
+  assert.ok([99, 100, 180].every((t) => automatic.tiles.some((tile) => tile.t_ms === t)));
+});

@@ -1,9 +1,17 @@
+import { assetRuntime } from './asset-runtime.js';
 import { fail } from './util.js';
 
 /** A caused beat starts within this many ms after its cause's contact. */
 export const CHAIN_LEAD_MS = 80;
+const MAX_PHYSICAL_CONTACTS = 64;
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
 const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const timingCue = (value) => value === 'end' || (Number.isFinite(value) && value >= 0);
+const pointName = (v) => typeof v === 'string' && IDENTIFIER.test(v);
+const physicalCue = (value) => record(value)
+  && Object.keys(value).every((key) => ['at', 'from', 'to', 'maxDistance'].includes(key))
+  && timingCue(value.at) && pointName(value.from) && pointName(value.to) && value.from !== value.to
+  && Number.isFinite(value.maxDistance) && value.maxDistance >= 0 && value.maxDistance <= 4096;
 
 /**
  * Read an artboard's authoring-only `register` and `chain`:
@@ -22,10 +30,11 @@ export function readChain(register, chain, at) {
     fail(`${at}chain: expected { clip?, beats: [...] }`, 'list one beat per line of the chain: { id, channels, cause?, contacts? }');
   }
   const ids = new Set();
+  let physical = 0;
   const beats = chain.beats.map((beat, i) => {
     const where = `${at}chain.beats[${i}]`;
     if (!record(beat) || Object.keys(beat).some((key) => !['id', 'channels', 'cause', 'contacts'].includes(key))) {
-      fail(`${where}: expected { id, channels, cause?, contacts? }`, 'cause is "<beat>@<contact>"; contacts maps a name to a time in ms or "end"');
+      fail(`${where}: expected { id, channels, cause?, contacts? }`, 'cause is "<beat>@<contact>"; contacts maps a name to a time, "end", or a physical contact');
     }
     if (typeof beat.id !== 'string' || !IDENTIFIER.test(beat.id) || ids.has(beat.id)) fail(`${where}.id: expected a unique identifier`, 'name the beat');
     ids.add(beat.id);
@@ -36,8 +45,13 @@ export function readChain(register, chain, at) {
       fail(`${where}.cause: expected "<beat>@<contact>"`, 'name the beat that touches this one and the contact on it');
     }
     const contacts = beat.contacts ?? {};
-    if (!record(contacts) || Object.entries(contacts).some(([name, time]) => !IDENTIFIER.test(name) || !(time === 'end' || (typeof time === 'number' && time >= 0)))) {
+    if (!record(contacts) || Object.entries(contacts).some(([name, time]) => !IDENTIFIER.test(name) || !(timingCue(time) || physicalCue(time)))) {
       fail(`${where}.contacts: expected { name: ms | "end" }`, 'a contact is the moment this beat touches the next');
+    }
+    for (const contact of Object.values(contacts)) {
+      if (physicalCue(contact) && ++physical > MAX_PHYSICAL_CONTACTS) {
+        fail(`${where}.contacts: too many physical contacts`, `verify up to ${MAX_PHYSICAL_CONTACTS} named-point contacts per chain`);
+      }
     }
     return { id: beat.id, channels: beat.channels, cause: beat.cause, contacts, where };
   });
@@ -90,7 +104,8 @@ export function causalChain(asset, chain, severity = 'error') {
     timing.set(beat.id, time);
   }
   const contactAt = (beat, name) => {
-    const value = beat.contacts[name];
+    const cue = beat.contacts[name];
+    const value = physicalCue(cue) ? cue.at : cue;
     if (value === 'end') return timing.get(beat.id)?.end;
     return value;
   };
@@ -100,6 +115,62 @@ export function causalChain(asset, chain, severity = 'error') {
       ? `${uncaused.length} beats have no cause (${uncaused.map(({ id }) => id).join(', ')}); only the first beat, the trigger, may start on its own`
       : 'every beat has a cause, so the chain has no first beat', hint: 'give each later beat cause: "<beat>@<contact>"' });
   }
+  // Single root is necessary but not sufficient: a disconnected component can point around a loop.
+  const reported = new Set();
+  for (const beat of chain.beats) {
+    const route = [];
+    const visited = new Map();
+    let current = beat;
+    while (current?.cause) {
+      if (visited.has(current.id)) {
+        const cycle = route.slice(visited.get(current.id));
+        const key = [...cycle].sort().join('|');
+        if (cycle.length > 1 && !reported.has(key)) {
+          reported.add(key);
+          const path = [...cycle, cycle[0]];
+          errors.push({ rule: 'skac/causal-chain', cycle: path, error: `causal loop: ${path.join(' → ')}`,
+            hint: 'connect each reacting beat to the original trigger without a cycle' });
+        }
+        break;
+      }
+      visited.set(current.id, route.length);
+      route.push(current.id);
+      current = byId.get(current.cause.split('@')[0]);
+    }
+  }
+  const contacts = [];
+  const samples = new Map();
+  let clipPlayer;
+  for (const beat of chain.beats) {
+    for (const [name, contact] of Object.entries(beat.contacts)) {
+      if (!physicalCue(contact)) continue;
+      const at = contactAt(beat, name);
+      const label = `${beat.id}@${name}`;
+      if (at === undefined || at > clip.ms) {
+        errors.push({ rule: 'skac/causal-chain', contact: label, error: `physical contact ${label} needs a time inside clip "${clipName}"`,
+          hint: 'check contact timing and specify the contact in clip milliseconds' });
+        continue;
+      }
+      if (!samples.has(at)) {
+        const runtime = assetRuntime();
+        clipPlayer ??= runtime.assetClips(asset)[clipName];
+        const channels = { ...asset.channels, ...clipPlayer.play(at).channels };
+        samples.set(at, runtime.assetPoints(asset, channels, asset.artboard));
+      }
+      const points = samples.get(at);
+      const p = points?.[contact.from], q = points?.[contact.to];
+      const distance = p && q ? Math.hypot(p.x - q.x, p.y - q.y) : null;
+      const passed = distance !== null && distance <= contact.maxDistance;
+      const result = { contact: label, t_ms: at, from: contact.from, to: contact.to, distance,
+        maxDistance: contact.maxDistance, passed };
+      contacts.push(result);
+      if (!passed) errors.push({ rule: 'skac/causal-chain', ...result,
+        error: distance === null ? `physical contact ${label} names an unknown point`
+          : `physical contact ${label} misses by ${Number(distance.toFixed(3))} artboard points at ${at} ms (limit ${contact.maxDistance})`,
+        hint: `inspect asset frame --clip=${clipName} --trace=${at}; correct the points or the contact pose` });
+    }
+  }
+  if (contacts.length) report.contacts = contacts;
   const fired = new Map();
   for (const beat of chain.beats) {
     const time = timing.get(beat.id);
