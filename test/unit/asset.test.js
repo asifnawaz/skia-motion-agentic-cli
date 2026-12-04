@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { execute } from '../../src/cli.js';
@@ -820,4 +820,38 @@ test('asset check measures nested attachment transforms and catches drift within
   delete last.points.glow;
   save();
   assert.throws(() => run('check', 'attachments.motion.json'), /unknown point "glow"/);
+});
+
+test('build can require measured RTL text from the actual packaged artboard', async () => {
+  const { cwd, file, run } = fixture('reward-counter');
+  const scene = JSON.parse(readFileSync(file, 'utf8'));
+  scene.fontSlots = { Urdu: {} };
+  scene.artboard.nodes = [{ kind: 'text', text: 'یہ ایک آزمائش ہے', direction: 'rtl', x: 12, y: 10,
+    width: 220, fontSize: 18, fill: '#FFFFFF', fonts: ['Urdu'] }];
+  const font = `--font=Urdu=${new URL('../fixtures/fonts/NotoSansArabic-Subset.ttf', import.meta.url).pathname}`;
+  write(file, JSON.stringify(scene));
+  const ok = await run('build', file, '--require-text-layout', font, '--out=wide');
+  assert.equal(ok.textMeasured, 1);
+  assert.deepEqual(JSON.parse(readFileSync(ok.receipt, 'utf8')).textLayout.viewport, { width: scene.artboard.width, height: scene.artboard.height });
+  assert.equal(readFileSync(ok.storyboard).subarray(1, 4).toString('ascii'), 'PNG');
+  await assert.rejects(run('build', file, '--require-text-layout', '--out=missing'), (error) => {
+    assert.equal(error.extra.phase, 'text-layout');
+    assert.equal(error.extra.textLayout.measured, 0);
+    assert.equal(error.extra.problems[0].reason, 'missing-font-slots');
+    return true;
+  });
+  scene.artboard.nodes[0].width = 24;
+  write(file, JSON.stringify(scene));
+  const advisory = await run('check', file, '--text-layout', '--strict', font);
+  assert.equal(advisory.ok, true);
+  assert.equal(advisory.textLayout.overflow, 1);
+  await assert.rejects(run('build', file, '--require-text-layout', font, '--out=narrow'), (error) => {
+    assert.equal(error.extra.phase, 'text-layout');
+    assert.equal(error.extra.problems[0].code, 'text-overflow');
+    return true;
+  });
+  scene.artboard.nodes = [{ kind: 'ellipse', x: 4, y: 4, width: 16, height: 16, fill: '#225544' }];
+  write(file, JSON.stringify(scene));
+  await assert.rejects(run('build', file, '--require-text-layout', '--out=empty'), /no eligible labels/);
+  for (const name of ['missing', 'narrow', 'empty']) assert.equal(existsSync(join(cwd, name)), false);
 });

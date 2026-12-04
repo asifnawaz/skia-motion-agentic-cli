@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { loadConfig } from '../../src/config.js';
 import { BUILTIN_LIBS, buildWorklet, expandHome, LEFT_OUT, fetchSync, libFiles, readUserLibs, resolveLibs } from '../../src/libs.js';
@@ -14,7 +14,18 @@ import { tmp, write } from './helpers.js';
 import { installToyBuiltin, TOY_LIB, TOY_LICENSE } from './builtin-fixture.js';
 
 const ts = loadTypeScript({ projectDir: process.cwd() });
-const ONETAKE = join(homedir(), '.claude/skills/onetake/lib/motion.js');
+const pinnedFixture = process.env.SKAC_ONETAKE_SOURCE;
+const ONETAKE = pinnedFixture ? resolve(pinnedFixture) : join(homedir(), '.claude/skills/onetake/lib/motion.js');
+const skipOnetake = !pinnedFixture && !existsSync(ONETAKE) && 'onetake is not installed on this machine';
+const require = createRequire(import.meta.url);
+
+function loadOriginalCommonJs(dir, source) {
+  // Copy the original bytes to .cjs for the reference only. Following a symlink can put
+  // motion.js under a "type": "module" package and silently yield an empty namespace.
+  const file = join(dir, 'original.cjs');
+  write(file, source);
+  return require(file);
+}
 const offline = () => ({ code: 1, stdout: '', stderr: 'offline', error: new Error('ENOTFOUND') });
 const { fetcher, urls } = installToyBuiltin();
 const throwsHint = (fn, message, hint) => assert.throws(fn, (e) => message.test(e.message) && hint.test(e.hint));
@@ -179,9 +190,20 @@ test('worklet build of the fixture: every function carries worklet, state is lef
   assert.match(code, /export const clamp = \(v, a = 0, b = 1\) => \{ 'worklet'; return /);
   assert.match(code, /const powOut = \(n\) => \{ 'worklet'; return \(u\) => \{ 'worklet'; return /, 'nested closures are worklets too');
   const W = await load(dir, 'toy.worklet', code);
-  const O = createRequire(import.meta.url)(write(join(dir, 'toy.cjs'), FIXTURE) ?? join(dir, 'toy.cjs'));
+  const O = loadOriginalCommonJs(dir, FIXTURE);
   for (const t of [0, 0.3, 0.7, 1, 2]) assert.deepEqual(W.slide(t, 0.2, 1.2), O.slide(t, 0.2, 1.2));
   assert.equal(W.ease.cubicOut(0.4), O.ease.cubicOut(0.4));
+});
+
+test('the worklet reference uses CommonJS even if its source lives in a module package', () => {
+  const fixture = tmp();
+  write(join(fixture, 'package.json'), '{"type":"module"}');
+  const file = join(fixture, 'motion.js');
+  write(file, FIXTURE);
+  const original = loadOriginalCommonJs(tmp(), readFileSync(file));
+  assert.equal(original.version, '9.9');
+  assert.equal(typeof original.slide, 'function');
+  assert.deepEqual(original.sim.run(4), { n: 4 });
 });
 
 test('a lib that is not one wrapped function call, or has no OM object, is an error with a hint', () => {
@@ -262,12 +284,12 @@ const same = (a, b, path) => {
   } else assert.deepEqual(a, b, path);
 };
 
-test('golden: every export of the onetake worklet build equals the original, to 1e-9, at several times', { skip: !existsSync(ONETAKE) && 'onetake is not installed on this machine' }, async () => {
+test('golden: every export of the onetake worklet build equals the original, to 1e-9, at several times', { skip: skipOnetake }, async () => {
   const dir = tmp();
-  const source = readFileSync(ONETAKE, 'utf8');
-  const { exports, leftOut } = buildWorklet(ts, source, { name: 'onetake', srcName: 'motion.js' });
+  const source = readFileSync(ONETAKE);
+  const { exports, leftOut } = buildWorklet(ts, source.toString('utf8'), { name: 'onetake', srcName: 'motion.js' });
   const code = libFiles(ts, 'onetake', ONETAKE).get('src/motion/lib/onetake.worklet.ts'); // what create writes, notice and all
-  const O = createRequire(import.meta.url)(ONETAKE);
+  const O = loadOriginalCommonJs(dir, source);
   const W = await load(dir, 'onetake.worklet', code);
 
   // The exports are the OM keys minus the left-out ones, and the header lists exactly those.
@@ -313,7 +335,7 @@ test('golden: every export of the onetake worklet build equals the original, to 
   console.log(`golden: ${Object.keys(W).length} exports, ${calls} comparisons, ${fns} worklet functions`);
 });
 
-test('the real onetake build leaves out the four stateful moves and nothing else', { skip: !existsSync(ONETAKE) && 'onetake is not installed on this machine' }, () => {
+test('the real onetake build leaves out the four stateful moves and nothing else', { skip: skipOnetake }, () => {
   const { leftOut, exports } = buildWorklet(ts, readFileSync(ONETAKE, 'utf8'), { name: 'onetake' });
   assert.deepEqual(leftOut.map((l) => l.name).sort(), ['carouselLoop', 'lattice', 'silk', 'sim']);
   assert.equal(exports.length, 51);

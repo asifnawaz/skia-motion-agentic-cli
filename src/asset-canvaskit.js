@@ -243,3 +243,90 @@ export async function renderAssetPNG(asset, channels, values, size, background) 
   surface.delete();
   return Buffer.from(bytes);
 }
+
+/** Draw a bounded sheet from one replay and one prepared drawing. Each tile uses the same viewport as a PNG frame. */
+export async function renderAssetStoryboard(asset, rows, tiles, sheet, background) {
+  const { ck, decodeAssetImages, prepareAssetDrawing, drawAsset } = await drawModule();
+  const { fontSlots: _resolved, ...resolved } = asset;
+  const images = decodeAssetImages(resolved);
+  const drawing = prepareAssetDrawing(resolved, images);
+  const surface = ck.MakeSurface(sheet.width, sheet.height);
+  if (!surface) throw new Error('CanvasKit could not make a storyboard raster surface');
+  const canvas = surface.getCanvas();
+  const paint = new ck.Paint();
+  const faceBytes = readFileSync(join(PACKAGE_ROOT, 'templates', 'fonts', 'allo-1.0.3', 'Allo-Regular.otf'));
+  const face = ck.Typeface.MakeFreeTypeFaceFromData(faceBytes);
+  const font = new ck.Font(face, 12);
+  let snapshot;
+  try {
+    canvas.clear(ck.TRANSPARENT);
+    paint.setAntiAlias(true);
+    for (const [i, tile] of tiles.entries()) {
+      const { x, y, width, height, t_ms: ms } = tile;
+      const header = ck.XYWHRect(x, y - sheet.labelHeight, width, sheet.labelHeight);
+      paint.setColor(ck.Color(27, 34, 44));
+      canvas.drawRect(header, paint);
+      canvas.save();
+      canvas.clipRect(header, ck.ClipOp.Intersect, false);
+      paint.setColor(ck.Color(240, 245, 250));
+      const states = Object.values(tile.states ?? {}).join(' / ');
+      canvas.drawText(states ? `${ms} ms  ·  ${states}` : `${ms} ms`, x + 5, y - 6, paint, font);
+      canvas.restore();
+      canvas.save();
+      try {
+        canvas.translate(x, y);
+        const cell = ck.XYWHRect(0, 0, width, height);
+        canvas.clipRect(cell, ck.ClipOp.Intersect, false);
+        if (background) {
+          paint.setColor(ck.parseColorString(background));
+          canvas.drawRect(cell, paint);
+        }
+        const row = rows[i];
+        const text = Object.fromEntries(Object.entries(row.values).filter(([, value]) => typeof value === 'string'));
+        drawAsset(canvas, drawing, row.channels, width, height, images, text);
+      } finally {
+        canvas.restore();
+      }
+    }
+    surface.flush();
+    snapshot = surface.makeImageSnapshot();
+    const bytes = snapshot?.encodeToBytes();
+    if (!bytes) throw new Error('CanvasKit could not encode the storyboard PNG');
+    return Buffer.from(bytes);
+  } finally {
+    snapshot?.delete();
+    font.delete();
+    face?.delete();
+    paint.delete();
+    surface.delete();
+  }
+}
+
+/** One prepared raster surface per rig part. Reads only the requested pixel patch for seam verification. */
+export async function openAssetRaster(asset, size) {
+  const { ck, decodeAssetImages, prepareAssetDrawing, drawAsset } = await drawModule();
+  const { fontSlots: _resolved, ...resolved } = asset;
+  const images = decodeAssetImages(resolved);
+  const drawing = prepareAssetDrawing(resolved, images);
+  const surface = ck.MakeSurface(size.width, size.height);
+  if (!surface) throw new Error('CanvasKit could not make a rig raster surface');
+  const canvas = surface.getCanvas();
+  return {
+    pixels(channels, values, { x = 0, y = 0, width = size.width, height = size.height } = {}) {
+      canvas.clear(ck.TRANSPARENT);
+      const strings = Object.fromEntries(Object.entries(values).filter(([, v]) => typeof v === 'string'));
+      drawAsset(canvas, drawing, channels, size.width, size.height, images, strings);
+      surface.flush();
+      const result = canvas.readPixels(x, y, {
+        width, height, colorType: ck.ColorType.RGBA_8888,
+        alphaType: ck.AlphaType.Premul, colorSpace: ck.ColorSpace.SRGB,
+      });
+      if (!result) throw new Error('CanvasKit could not read rig pixels');
+      return result;
+    },
+    close() {
+      surface.delete();
+      for (const image of Object.values(images)) image.delete?.();
+    },
+  };
+}

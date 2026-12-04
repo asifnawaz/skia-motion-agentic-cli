@@ -1,13 +1,16 @@
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync, constants } from 'node:fs';
-import { dirname, extname, join, resolve } from 'node:path';
+import { createHash } from 'node:crypto';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, constants } from 'node:fs';
+import { basename, dirname, extname, join, resolve } from 'node:path';
 import { parseCommands } from './args.js';
+import { verifyRigContract } from './asset-rig-contract.js';
+import { auditMotion } from './asset-motion-audit.js';
 import { assetGuide } from './asset-guide.js';
 import { previewHTML } from './asset-preview.js';
 import { extentKey, measureImageInk, measureTextExtents, measureTextLayout } from './asset-text-layout.js';
 import { platesOf, textInPlate } from './asset-plate.js';
 import { causalChain } from './asset-chain.js';
-import { measureAssetFrames, renderAssetPNG } from './asset-canvaskit.js';
+import { measureAssetFrames, renderAssetPNG, renderAssetStoryboard } from './asset-canvaskit.js';
 import { aimLandings, hasAims } from './asset-land.js';
 import { measureLandings, splitAuthoring, textClearance } from './asset-clear.js';
 import { loadConfig } from './config.js';
@@ -33,6 +36,9 @@ const USAGE = [
   'skac asset trace <file> --trace=0,250,800 --commands "health=0.2@0.1 reload@0.25"',
   'skac asset cost <file> [--trace=0:3000:16] [--commands=cue@0] [--size=360x640] [--font=slot=font.ttf] (frame time and Skia objects per frame, drawn by the app\'s own draw code)',
   'skac asset frame <file> --trace=250 [--font=slot=font.ttf] [--size=1200x240] [--out=<frame.svg|frame.png>] [--background=#FFFFFF]',
+  'skac asset build <source.motion.json> [--out=<new-directory>] [--artboard=<name>] [--commands=cue@0.1] [--trace=0,200,500] [--rig-contract=<file.json>] [--require-text-layout] [--strict]',
+  'skac asset audit <file> [--clip=<name>] [--trace=0:1000:8] [--commands=cue@0.1] [--channel=angle] [--max-step=12] [--max-hold=100] [--strict]',
+  'skac asset storyboard <file> [--clip=<name>] [--trace=0:600:100] [--commands=cue@0.1] [--size=320x180] [--columns=3] [--out=<sheet.png>] [--force]',
   'skac asset preview <file.skmotion> [--artboard=<name>] [--font=slot=font.ttf] [--size=1200x240] [--out=<preview.html>] [--force]',
   'skac asset types <file> [--artboard=<name>] [--out=<bindings.d.ts>] [--force|--check]',
   'skac asset pack <file> [--format=json|binary] [--fonts=host] [--out=<name.skmotion>] [--force]',
@@ -197,10 +203,10 @@ function migrateAsset(input, flags, cwd) {
   };
 }
 
-function readAsset(path, authoring) {
+function readAsset(path, authoring, inputBytes) {
   let bytes;
   try {
-    bytes = readFileSync(path);
+    bytes = inputBytes ?? readFileSync(path);
   } catch {
     fail(`cannot read ${path}`, 'pass a JSON source or a .skmotion file');
   }
@@ -358,6 +364,27 @@ function trace(asset, flags, viewport = traceViewport(flags.size)) {
   } catch (error) {
     fail(error.message, 'run skac asset check <file> to inspect supported inputs');
   }
+}
+
+function auditEnd(longest, commands) {
+  const events = commands ? parseCommands(commands).events : [];
+  const cue = events.reduce((last, { at }) => Math.max(last, at * 1000), 0);
+  return Math.min(60000, Math.max(1000, Math.ceil(cue + longest)));
+}
+
+function namedClip(asset, flags) {
+  if (flags.clip === undefined) return undefined;
+  if (!Object.hasOwn(asset.clips, flags.clip)) fail(`unknown asset clip "${flags.clip}"`, 'use asset check to list clip names');
+  if (flags.commands) fail('named clip and machine commands are alternatives', 'remove --clip to replay machine inputs');
+  return assetRuntime().assetClips(asset)[flags.clip];
+}
+
+function sampleClip(asset, clip, flags, times) {
+  const values = Object.fromEntries(Object.entries(asset.machine.values ?? {}).map(([name, def]) => [name, def.default]));
+  return times.map((t_ms) => ({
+    t_ms, states: { clip: flags.clip }, values, markers: [],
+    channels: { ...asset.channels, ...clip.play(flags.reduced ? clip.reducedAt ?? clip.ms : t_ms).channels },
+  }));
 }
 
 function writeOutput(path, content, force) {
@@ -551,14 +578,16 @@ function placement(runtime, visual, rows, viewport, { extents, imageInk }, autho
 export function assetCommand(args, flags, cwd) {
   const [action, input, output] = args;
   if (!action) return { ok: true, commands: USAGE, schema: 'skac.asset/1', next: 'skac asset guide' };
-  if (flags['text-layout'] && action !== 'check') fail('--text-layout is for asset check', 'run skac asset check <file> --text-layout');
-  if (flags.strict && action !== 'check') fail('--strict is for asset check', 'run skac asset check <file> --strict');
-  if (flags.fonts !== undefined && action !== 'pack') {
+  if (flags['require-text-layout'] && action !== 'build') fail('--require-text-layout is for asset build', 'run skac asset build <file> --require-text-layout');
+  if ((flags['rig-contract'] !== undefined || flags['require-rig']) && action !== 'build') fail('--rig-contract and --require-rig are for asset build', 'run skac asset build <file> --rig-contract=rig.json');
+  if (flags['text-layout'] && !['check', 'build'].includes(action)) fail('--text-layout is for asset check', 'run skac asset check <file> --text-layout');
+  if (flags.strict && !['check', 'audit', 'build'].includes(action)) fail('--strict is for asset check or audit', 'run skac asset check <file> --strict');
+  if (flags.fonts !== undefined && !['pack', 'build'].includes(action)) {
     fail('--fonts=host is for asset pack', 'use it to omit embedded fonts from an asset that uses font slots');
   }
   if (flags.fonts !== undefined && flags.fonts !== 'host') fail('unknown font export option', 'use --fonts=host or omit --fonts to keep the authored fallbacks');
-  if (flags.font?.length && !['preview', 'frame', 'cost', 'check', 'pack', 'trace'].includes(action)) {
-    fail('--font is for asset preview, frame, check, pack or trace', 'supply --font=slot=path/to/font.ttf');
+  if (flags.font?.length && !['preview', 'frame', 'storyboard', 'audit', 'build', 'cost', 'check', 'pack', 'trace'].includes(action)) {
+    fail('--font is not supported by this asset command', 'supply --font=slot=path/to/font.ttf');
   }
   if (action === 'sample') return sample(input, output, cwd, flags.force);
   if (action === 'guide' && !output) {
@@ -569,12 +598,147 @@ export function assetCommand(args, flags, cwd) {
   if (action === 'image' && input && !output) return embedImage(resolve(cwd, input), flags.size);
   if (action === 'resource' && input && !output) return embedResource(resolve(cwd, input));
   if (action === 'migrate' && input && !output) return migrateAsset(input, flags, cwd);
-  if (!['check', 'trace', 'frame', 'cost', 'pack', 'unpack', 'types', 'preview'].includes(action) || !input || output) {
+  if (!['check', 'trace', 'frame', 'storyboard', 'audit', 'build', 'cost', 'pack', 'unpack', 'types', 'preview'].includes(action) || !input || output) {
     fail('invalid asset command', 'run skac asset for the command list');
   }
   const path = resolve(cwd, input);
+  if (action === 'build') return buildAsset(input, path, flags, cwd);
   const read = readAsset(path, action === 'pack' || action === 'check');
   return read.aims ? aimSource(read, path, flags, cwd).then((aimed) => assetAction(action, input, path, flags, cwd, aimed)) : assetAction(action, input, path, flags, cwd, read);
+}
+
+/** Check named-clip contact independently of machine entry. An idle replay cannot prove a moving joint stays attached. */
+function buildClipAttachments(board, flags, path) {
+  if (!board.attachments?.length) return { clips: 0, samples: 0, maxGap: 0 };
+  const runtime = assetRuntime();
+  const selected = flags.clip === undefined ? Object.entries(runtime.assetClips(board)) : [[flags.clip, namedClip(board, flags)]];
+  if (selected.length > 64) fail('too many clips for one rig contact check', 'verify named clips separately with --clip');
+  const viewport = traceViewport(flags.size) ?? board.artboard;
+  let samples = 0;
+  let maxGap = 0;
+  for (const [clipName, clip] of selected) {
+    const end = Math.ceil(clip.ms);
+    const step = Math.max(8, Math.ceil(end / 400));
+    const times = end ? traceTimes(`0:${end}:${step}`) : [0];
+    const rows = times.map((t_ms) => ({
+      t_ms, points: runtime.assetPoints(board, { ...board.channels, ...clip.play(t_ms).channels }, viewport),
+    }));
+    samples += rows.length;
+    const contacts = runtime.measureAttachments(board.attachments, rows);
+    for (const contact of contacts) {
+      maxGap = Math.max(maxGap, contact.distance);
+      if (contact.distance <= contact.maxDistance) continue;
+      const { from, to, t_ms: at, distance, maxDistance } = contact;
+      const frames = [...new Set([Math.max(0, at - 32), at, Math.min(end, at + 32)])].join(',');
+      const outArgs = flags.artboard ? [`--artboard=${flags.artboard}`] : [];
+      if (flags.size) outArgs.push(`--size=${flags.size}`);
+      fail(`rig contact ${from} → ${to} separates in clip "${clipName}" at ${at} ms`,
+        'check the cut, mirrored joint and parent pivot before trying to hide the gap with extra keyframes', {
+          clip: clipName, contact: { from, to, t_ms: at, distance, maxDistance },
+          inspectArgv: ['skac', 'asset', 'storyboard', path, `--clip=${clipName}`, `--trace=${frames}`, ...outArgs],
+        });
+    }
+  }
+  return { clips: selected.length, samples, maxGap };
+}
+
+const sha256 = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
+
+async function buildAsset(input, path, flags, cwd) {
+  if (extname(path).toLowerCase() !== '.json') fail('asset build takes an editable JSON source', 'unpack a .skmotion file first if it needs changes');
+  const stem = basename(input).replace(/(?:\.motion)?\.json$/i, '');
+  const sidecar = join(dirname(path), `${stem}.rig.json`);
+  const rigContract = flags['rig-contract'] === undefined ? (existsSync(sidecar) ? sidecar : undefined) : resolve(cwd, flags['rig-contract']);
+  if (flags['require-rig'] && !rigContract) fail('asset build requires a rig contract', 'supply --rig-contract or save a <name>.rig.json sidecar', { phase: 'rig-contract', published: false });
+  const destination = resolve(cwd, flags.out ?? join('skia-motion-out', `${stem}.verified`));
+  if (flags.force) fail('asset build does not replace a previous receipt', 'choose a new --out directory');
+  if (existsSync(destination)) fail(`destination exists: ${destination}`, 'choose a new --out directory');
+  let phase = 'source';
+  let stage;
+  try {
+    const sourceInfo = statSync(path);
+    if (!sourceInfo.isFile() || sourceInfo.size > assetRuntime().MAX_ASSET_SOURCE_BYTES) {
+      fail('expected a regular JSON file within the source size limit', 'choose a smaller .motion.json source');
+    }
+    const bytes = readFileSync(path);
+    const sourceHash = createHash('sha256').update(bytes).digest('hex');
+    const read = readAsset(path, true, bytes);
+    const snapshot = read.aims ? await aimSource(read, path, flags, cwd) : read;
+    const board = assetRuntime().selectArtboard(snapshot.file, flags.artboard);
+    const longest = Math.max(0, ...Object.values(board.clips).map((clip) => clip.ms));
+    const checkEnd = auditEnd(longest, flags.commands);
+    const dense = `0:${checkEnd}:${Math.max(8, Math.ceil(checkEnd / 400))}`;
+    phase = 'check';
+    const check = await assetAction('check', input, path, { ...flags, trace: dense }, cwd, snapshot);
+    phase = 'rig-contact';
+    const rigContacts = buildClipAttachments(board, flags, path);
+    phase = 'audit';
+    // Use the dense diagnostic cadence unless explicitly auditing a scripted replay.
+    const audit = await assetAction('audit', input, path, { ...flags, trace: undefined }, cwd, snapshot);
+    phase = 'pack';
+    mkdirSync(dirname(destination), { recursive: true });
+    stage = mkdtempSync(join(dirname(destination), '.skac-build-'));
+    const packed = join(stage, 'asset.skmotion');
+    const sheet = join(stage, 'storyboard.png');
+    const pack = await assetAction('pack', input, path, { ...flags, out: packed, format: flags.format ?? 'binary' }, cwd, snapshot);
+    const packedSource = readAsset(packed, false);
+    let textLayout;
+    if (flags['require-text-layout']) {
+      phase = 'text-layout';
+      const text = await assetAction('check', packed, packed, { ...flags, 'text-layout': true, trace: dense }, cwd, packedSource);
+      textLayout = text.textLayout;
+      const findings = text.warnings.filter(({ code }) => code === 'text-layout-unavailable' || code === 'text-overflow');
+      if (!textLayout.measured || textLayout.unmeasured || textLayout.overflow) {
+        const first = findings[0];
+        const problems = findings.slice(0, 12).map(({ code, where, t_ms, reason, slots, error, hint }) =>
+          ({ code, where, t_ms, ...(reason && { reason }), ...(slots && { slots }), error, hint }));
+        fail(first ? `required text layout failed at ${first.where} (${first.t_ms} ms): ${first.error}`
+          : 'required text layout found no eligible labels', first?.hint ?? 'use this option on artboards that must contain measurable text',
+          { textLayout, problems, hiddenFindings: Math.max(0, findings.length - problems.length) });
+      }
+    }
+    let rig;
+    if (rigContract) {
+      phase = 'rig-contract';
+      const runtime = assetRuntime();
+      const shipped = runtime.selectArtboard(packedSource.file, flags.artboard);
+      const { fonts, missing } = runtime.resolveAssetFonts(shipped, readFontOverrides(shipped, flags.font, cwd));
+      if (missing.length || Object.keys(shipped.imageSlots ?? {}).length) {
+        fail('rig contract needs the packed artwork and fonts to be available',
+          'embed rig images and supply every host font slot with --font');
+      }
+      const [pose] = trace(shipped, { trace: '0', commands: undefined, reduced: false }, shipped.artboard);
+      rig = await verifyRigContract({ ...shipped, fonts }, rigContract, pose, { artboard: flags.artboard, input: path });
+    }
+    phase = 'storyboard';
+    // Render the actual packed bytes rather than the source, so the receipt verifies what ships.
+    const paint = await assetAction('storyboard', packed, packed, { ...flags, out: sheet }, cwd, packedSource);
+    phase = 'publish';
+    if (sha256(path) !== sourceHash) fail('source changed during the build', 're-run the build against the current source');
+    const receipt = {
+      schema: 'skac.receipt/1', name: check.name, source: { path, sha256: sourceHash },
+      ...(paint.selectedArtboard && { artboard: paint.selectedArtboard }),
+      checks: { warnings: check.warnings?.length ?? 0, budgetFindings: audit.findings.length, rigContacts, visualReview: 'not automatically scored' },
+      ...(rig && { rig }), ...(textLayout && { textLayout }), ...(check.chain && { causalChain: check.chain }),
+      timing: { suspects: audit.suspects.map(({ inspectArgv, ...finding }) => finding) },
+      artifacts: {
+        pack: { name: 'asset.skmotion', bytes: pack.bytes, sha256: sha256(packed) },
+        storyboard: { name: 'storyboard.png', sha256: sha256(sheet), frames: paint.tiles.length },
+      },
+    };
+    writeFileSync(join(stage, 'receipt.json'), JSON.stringify(receipt, null, 2) + '\n');
+    if (existsSync(destination)) fail(`destination exists: ${destination}`, 'choose a new --out directory');
+    renameSync(stage, destination);
+    stage = undefined;
+    return { ok: true, name: check.name, directory: destination, receipt: join(destination, 'receipt.json'),
+      pack: join(destination, 'asset.skmotion'), storyboard: join(destination, 'storyboard.png'),
+      frames: paint.tiles.length, warnings: receipt.checks.warnings, ...(textLayout && { textMeasured: textLayout.measured }), suspects: audit.suspects.length, budgetFindings: audit.findings.length,
+      ...(rig && { rigChecks: (rig.rest ? 1 : 0) + rig.seams.length + rig.plants.length + rig.poses.length + rig.contours.length + rig.replays.length }) };
+  } catch (error) {
+    fail(error.message, error.hint ?? 'inspect the failing build phase and rerun', { ...error.extra, phase, published: false });
+  } finally {
+    if (stage) rmSync(stage, { recursive: true, force: true });
+  }
 }
 
 /** Run an asset command on a file already read (and its landings aimed). */
@@ -707,6 +871,129 @@ function assetAction(action, input, path, flags, cwd, { file, source, binary, bo
       note: 'Times are from the CPU rasteriser in Node: compare files and versions, not phones. Objects per frame are what the draw code allocates each frame on the UI thread.',
       ...(warnings.length && { warnings }),
     }));
+  }
+  if (action === 'audit') {
+    // A default agent audit must inspect authored motion, not accidentally trace their idle entry state.
+    const animated = flags.clip === undefined && !flags.commands
+      ? Object.entries(asset.clips).filter(([, clip]) => clip.ms > 0 && Object.keys(clip.tracks).length > 0)
+      : [];
+    if (animated.length) {
+      const reports = animated.slice(0, 32).map(([clip]) =>
+        assetAction(action, input, path, { ...flags, clip, strict: false }, cwd, { file, source, binary, boards, aimed }));
+      const findings = reports.flatMap((r) => r.findings.map((item) => ({ clip: r.clip, ...item })));
+      const suspects = reports.flatMap((r) => r.suspects.map((item) => ({ clip: r.clip, ...item })))
+        .sort((a, b) => b.priority - a.priority).slice(0, 16);
+      const result = { ok: true, mode: 'clip-scan', name: asset.name, source: path, ...bundleInfo,
+        scannedClips: reports.length, omittedClips: animated.slice(32).map(([name]) => name),
+        clips: reports.map(({ clip, samples, movingChannels, suspectCount }) => ({ clip, samples, movingChannels, suspectCount })),
+        findings, suspects, note: 'Default audit scans named clips. Pass --commands to audit a machine replay, including interruptions.' };
+      if (flags.strict && findings.length) {
+        const { ok: _ok, ...evidence } = result;
+        fail('asset motion exceeds the selected budget', 'inspect the reported timestamps or adjust the budget if the motion is intentional', evidence);
+      }
+      return result;
+    }
+    const selected = namedClip(asset, flags);
+    const longest = selected?.ms ?? Math.max(0, ...Object.values(asset.clips).map((clip) => clip.ms));
+    // The default is dense enough for a quick look. Pass explicit times to enforce a project cadence.
+    const end = selected ? Math.min(60000, Math.max(16, Math.ceil(longest))) : auditEnd(longest, flags.commands);
+    const step = Math.max(8, Math.ceil(end / 400));
+    const spec = flags.trace ?? `0:${end}:${step}`;
+    const times = traceTimes(spec);
+    if (times.length < 2 || times.some((t, i) => i > 0 && t <= times[i - 1])) {
+      fail('audit needs at least two increasing sample times', 'use an increasing fixed cadence like --trace=0:1000:8');
+    }
+    const rows = selected
+      ? sampleClip(asset, selected, flags, times)
+      : trace(asset, { ...flags, trace: spec });
+    const names = [...new Set(flags.channel ?? (selected ? Object.keys(asset.clips[flags.clip].tracks) : Object.keys(asset.channels)))];
+    if (!names.length && flags.channel === undefined) return { ok: true, name: asset.name, mode: 'static', findings: [], suspects: [] };
+    if (!names.length || names.length > 512 || names.some((name) => !Object.hasOwn(asset.channels, name))) {
+      fail('audit needs 1 to 512 declared channels', 'use --channel=<name> for each channel to inspect, or list channels with asset check');
+    }
+    const budget = (key) => {
+      if (flags[key] === undefined) return undefined;
+      const value = Number(flags[key]);
+      if (!flags[key].trim() || !Number.isFinite(value) || value < 0) fail(`invalid --${key}`, 'use a non-negative finite number');
+      return value;
+    };
+    const thresholds = { maxStep: budget('max-step'), maxHold: budget('max-hold'), epsilon: budget('epsilon') ?? 0.0001 };
+    const result = auditMotion(rows, names, thresholds);
+    const outArgs = [...(flags.clip ? [`--clip=${flags.clip}`] : []),
+      ...(flags.commands ? [`--commands=${flags.commands}`] : []),
+      ...(flags.size ? [`--size=${flags.size}`] : []), ...(flags.artboard ? [`--artboard=${flags.artboard}`] : []),
+      ...(flags.font ?? []).map((font) => `--font=${font}`), ...(flags.reduced ? ['--reduced'] : [])];
+    const suspects = result.suspects.map(({ score, ...s }) => {
+      const cuts = [...new Set([Math.max(0, s.fromMs - 32), s.fromMs, Math.round((s.fromMs + s.toMs) / 2), s.toMs,
+        Math.min(60000, s.toMs + 32)])].sort((a, b) => a - b);
+      const safe = (str) => String(str).replace(/[^a-z0-9_-]/gi, '_');
+      const output = join('skia-motion-out', 'audit', `${safe(asset.name)}-${safe(flags.clip ?? 'replay')}-${safe(s.channel)}-${s.fromMs}-${safe(s.code)}.png`);
+      return { ...s, priority: +score.toFixed(3),
+        inspectArgv: ['skac', 'asset', 'storyboard', path, `--trace=${cuts.join(',')}`, `--out=${output}`, ...outArgs, '--force'] };
+    });
+    const compact = flags.channel === undefined;
+    const report = { ok: true, name: asset.name, source: path, ...(selected && { clip: flags.clip }), ...bundleInfo,
+      trace: spec, samples: rows.length, thresholds, ...result,
+      channels: compact ? result.channels.slice(0, 12) : result.channels, suspects,
+      note: 'Authored channel samples, not device frame timing. Auto suspects are advisory. Holds before the first change or after the last change are ignored.' };
+    if (flags.strict && report.findings.length) {
+      const { ok: _ok, ...evidence } = report;
+      fail('asset motion exceeds the selected budget', 'inspect the reported timestamps with asset storyboard, or adjust the budget if the motion is intentional', evidence);
+    }
+    return report;
+  }
+  if (action === 'storyboard') {
+    const selected = namedClip(asset, flags);
+    const natural = asset.artboard;
+    const scale = Math.min(1, 480 / Math.max(natural.width, natural.height));
+    const size = traceViewport(flags.size) ?? {
+      width: Math.max(1, Math.round(natural.width * scale)),
+      height: Math.max(1, Math.round(natural.height * scale)),
+    };
+    const longest = Math.max(0, ...Object.values(asset.clips ?? {}).map((clip) => clip?.ms ?? 0));
+    const events = !flags.trace && flags.commands ? parseCommands(flags.commands).events : [];
+    const cues = [...new Set(events.map(({ at }) => Math.round(at * 1000)))].sort((a, b) => a - b);
+    const duration = selected ? Math.min(60000, Math.max(1, Math.ceil(selected.ms))) : Math.min(60000, Math.max(1000, Math.ceil(longest), (cues.at(-1) ?? 0) + Math.max(300, Math.ceil(longest))));
+    const moments = new Set(Array.from({ length: 9 }, (_, i) => Math.round(i * duration / 8)));
+    // Prioritise before/after the first few cues. For dense scripts the caller can choose a range.
+    for (const t of cues.slice(0, 4)) {
+      for (const delta of [-1, 0, 80, 200]) moments.add(Math.max(0, Math.min(duration, t + delta)));
+    }
+    const traceSpec = flags.trace ?? [...moments].sort((a, b) => a - b).join(',');
+    const times = traceTimes(traceSpec);
+    if (times.length > 48) fail('storyboard has more than 48 frames', 'use fewer sample times or split the interaction into two sheets');
+    const defaultColumns = Math.min(4, Math.ceil(Math.sqrt(times.length)));
+    const requested = flags.columns === undefined ? defaultColumns : Number(flags.columns);
+    if (!Number.isInteger(requested) || requested < 1 || requested > 12) {
+      fail('invalid storyboard columns', 'use an integer from 1 to 12');
+    }
+    const columns = Math.min(requested, times.length);
+    const pad = 8, labelHeight = 22;
+    const width = pad + columns * (size.width + pad);
+    const height = pad + Math.ceil(times.length / columns) * (size.height + labelHeight + pad);
+    if (width > 4096 || height > 4096) fail('storyboard exceeds 4096 pixels on an edge', 'lower --size, change --columns, or sample fewer frames');
+    const suffix = flags.artboard && isBundle ? `.${flags.artboard}` : '';
+    const destination = resolve(cwd, flags.out ?? `${stem}${suffix}.storyboard.png`);
+    if (destination === path || extname(destination).toLowerCase() !== '.png') {
+      fail('storyboard output must be a separate PNG file', 'choose a different --out path ending in .png');
+    }
+    if (!flags.force && existsSync(destination)) fail(`destination exists: ${destination}`, 'pick another destination or pass --force');
+    const rows = selected ? sampleClip(asset, selected, flags, times) : trace(asset, { ...flags, trace: traceSpec }, size);
+    const tiles = rows.map((row, index) => ({
+      x: pad + (index % columns) * (size.width + pad),
+      y: pad + Math.floor(index / columns) * (size.height + labelHeight + pad) + labelHeight,
+      width: size.width, height: size.height, t_ms: row.t_ms, states: row.states, markers: row.markers,
+    }));
+    const visual = binary || extname(path).toLowerCase() === '.skmotion' ? asset : applyDefaultFont(asset);
+    const { fonts, warnings } = previewFonts(assetRuntime().resolveAssetFonts(visual, hostFonts));
+    const drawn = { ...visual, fonts };
+    return (visual.imageInk ? Promise.resolve(drawn) : addRowImageInk(drawn))
+      .then((board) => renderAssetStoryboard(board, rows, tiles, { width, height, labelHeight }, flags.background))
+      .then((bytes) => {
+        writeOutput(destination, bytes, flags.force);
+        return { ok: true, name: asset.name, file: destination, renderer: 'canvaskit', width, height, columns, tiles,
+          ...bundleInfo, ...(warnings.length && { warnings }) };
+      });
   }
   if (action === 'frame') {
     if (flags.trace && /[,:]/.test(flags.trace)) fail('asset frame takes one time', 'like --trace=250');

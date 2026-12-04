@@ -14,12 +14,55 @@ Run `skac --version`, `skac asset`, and `skac asset guide` to see the installed 
 | `asset check <file>` | Validate a scene and report warnings. Use `--artboard` for a bundle and `--size`, `--commands` and `--trace` to sample attachment motion. Add `--text-layout` to detect overflow and repeat `--font=slot=font.ttf` to supply host faces. On a JSON source it also judges each declared landing (`skac/landing`), keeps drawn pieces 4 pt clear of text at rest (`skac/text-clear`) and centres text and icons on their plates (`skac/text-in-plate`), all by laid-out ink (the two text rules warn; `--strict` or `"checks": "strict"` in the asset makes them errors), and times an earned moment's beats from their causes (`skac/causal-chain`); see `asset guide landings` and `asset guide plates`. |
 | `asset trace <file>` | Sample states, values, channels and markers at millisecond times. Event times in `--commands` use seconds. |
 | `asset frame <file>` | Write a still for one sampled time. `--out=<name>.png` draws it with the app's own Skia draw code over CanvasKit, so blur, gradients, meshes, clips and text match the phone; `--background=#RRGGBB` fills behind it (default transparent). Otherwise it writes an SVG approximation. |
+| `asset build <source.motion.json>` | Check and audit the source, replay declared rig attachments in every named clip, pack it, then render a storyboard from the actual pack. Publishes one new directory with `asset.skmotion`, `storyboard.png` and a compact receipt containing SHA-256 fingerprints. On failure it reports the phase and publishes nothing. Choose a new `--out` for each iteration. |
+| `asset audit <file>` | Automatically scan named clips and channels for likely snaps and interior holds, with exact storyboard argv for each suspect. Replay inputs or sample a named clip directly with `--clip`. Repeat `--channel` to choose comparable units. Set `--max-step` (units between sample times) and `--max-hold` (ms) for findings; `--strict` makes findings a CI failure. Use the same cadence for comparisons. This tests authored motion, not render hitches on a device. |
+| `asset storyboard <file>` | Replay a source or packed asset once and render a labelled PNG contact sheet with the CanvasKit renderer used by `asset frame`. Use `--commands` to replay inputs, `--trace` for explicit sample times, and `--size` for each tile’s viewport. Without explicit times it samples an even timeline and around the first few commands. The response lists tile coordinates, state and markers. Accepts `--artboard`, `--font`, `--reduced`, `--background`, `--columns`, and `--force`. Up to 48 tiles and 4096 pixels per sheet edge. |
 | `asset pack <file>` | Write a `.skmotion` and report `sizeBreakdown`. Use `--format=binary` for compact resource storage and `--fonts=host` for a scene that uses font slots or platform text. |
 | `asset cost <file>` | Play the file's frames (every 16 ms of its longest clip, or `--trace`, with `--commands` for inputs) through the app's own draw code over CanvasKit. It reports prepare time, first-frame time, frame-time percentiles, the Skia objects drawing makes per frame by kind, and decoded image memory with mip levels. Use it to compare files and versions; the times are not a phone's. See `asset guide performance`. |
 | `asset migrate <file>` | Upgrade a file to the CLI's format through the registered steps. `--dry-run` lists the steps and changed fields; otherwise it writes `<name>.migrated.<ext>` (or `--out`) in the input's format and checks it. A current file needs nothing. See `asset guide migrate`. |
 | `asset preview <file.skmotion>` | Open the actual packed asset in an offline interactive HTML preview. Supply required local fonts with repeatable `--font=slot=font.ttf`. The same mappings work in `asset frame`, `check`, `trace` and `pack`, where they only measure text (a landing with `aim` needs them for a target in a host slot) and embed nothing. |
 | `asset unpack <file.skmotion>` | Recover editable JSON on builds that list this command. |
 | `asset image`, `asset resource`, `asset types` | Embed artwork and media or generate typed app bindings. |
+
+### Verification by use case
+
+Use the same build pipeline for every asset, then enable the gates that apply. A successful build is not a claim that a skipped category passed.
+
+| Use case | What to verify | Evidence still needed |
+| --- | --- | --- |
+| Characters and cut-out rigs | Approved rest image, overlapping painted seams or a single deforming contour, planted contacts, pose range, limb speed | Full-speed silhouette, expression and material style |
+| Props and earned reveals | Contact geometry at the declared beat, causal graph, and timing; keep light or sound cues as timing only | Visual surface contact and whether the reaction feels motivated |
+| HUDs, counters and localised UI | Required packed text measurement, short and long strings, missing glyphs/fonts, normal and/or narrow viewport | Intended typeface and in-app text scale on device |
+| Input-driven state transitions | Replay normal, repeated and intentionally interrupted paths. Check blended attachments and require the expected state. | Behaviour outside the supplied replay and platform frame pacing |
+| Packaging, styles and resources | Pack and decode with recorded settings; inspect rendered output, resolve host slots and compare byte or pixel parity when the result should not change | Appearance at target display size and real device memory/frame cost |
+
+For text-critical artboards, `skac asset build scene.motion.json --require-text-layout` checks the staged pack before publishing. It rejects sampled overflow, unavailable layout, and zero eligible text samples. Pass `--font=slot=path.ttf` for a required host face without a fallback and supply the expected host strings with `--commands`. Re-run at required sizes with `--size`. Without this flag, existing text layout checks remain advisory. Viewport and sample counts are in the receipt; the result cannot prove behaviour for text or sizes it never sampled.
+
+For an authored causal beat, a contact may be a cue time (or `"end"`) or `{"at":100,"from":"striker","to":"target","maxDistance":2}`. The physical form measures transformed points in natural artboard coordinates at that exact clip time. Cue-only effects do not need physical points. Authoring rejects disconnected causal loops. Named-point contact is not pixel collision.
+
+### Rig paint, contact and key poses
+
+Run `skac asset build scene.motion.json --rig-contract=scene.rig.json --require-rig`. Builds look for a matching `<name>.rig.json` sidecar automatically. `--require-rig` fails instead of silently skipping it. Tests run against the staged **packed** asset before the build releases it.
+
+```json
+{
+  "schema": "skac.rig-contract/1",
+  "rest": {"reference":"uncut-rest.png","pixelDelta":12,"maxChangedFraction":0.005},
+  "seams": [{"id":"elbow","parent":"sleeveSocket","child":"sleeveJoint","clip":"wave","radius":6,"minOverlap":0.55,"stepMs":32}],
+  "plants": [{"id":"support","point":"pawGround","clip":"wave","fromMs":0,"toMs":870,"maxDrift":0.5,"groundY":343}],
+  "poses": [{"id":"paw-upright","point":"pawTip","relativeTo":"wrist","clip":"wave","fromMs":255,"toMs":525,"dx":[-8,8],"dy":[-27,-21]}]
+}
+```
+
+- `rest.reference` is the independently approved neutral PNG in natural artboard size. Paths are relative to the contract. Optionally set `referenceSha256` to pin the accepted bytes. Pixels compare premultiplied colour and alpha on the union of painted pixels. Do not replace a failing reference with a render from the candidate.
+- `seams` point to two independent painted groups. Each is rendered in isolation, retaining its ancestor transforms and clipping. The gate measures the fraction of a disk around the join where **both** have at least 50% alpha. It tests regular time samples, affecting keys and their midpoints. Backgrounds or props elsewhere cannot hide a detached sleeve.
+- `plants` use named points owned by painted groups. The gate measures total positional drift from the window’s first pose and, if declared, deviation from the floor. Windows are in clip milliseconds, not host wall time.
+- `poses` enforce distances or directions in artboard coordinates over an authored clip window. `dx` and `dy` are inclusive ranges for subject minus reference (positive right/down); use either or both. Mark the painted subject and reference on their rig groups. The gate samples every 16 ms, affected keys and their midpoints, and returns the worst frame. Block the key poses visually and set the intended bounds before tuning. Render the worst frame and inspect the full gesture at display size; a numerical pass is not an art review.
+- A pose can add `maxSpeed` (artboard points per second) on a nonzero window. This limits sampled movement relative to the reference point, not rotation of the rig controller. The receipt includes the two times bracketing the fastest sampled interval. Choose the budget for the asset and still watch playback.
+- Optional `contours` entries such as `{"id":"sleeve-silhouette","part":"sleeveOutline"}` assert that the named group owns one closed filled path with one subpath and no group clip. Use it where the design requires a single deforming outline; trim belongs in sibling groups. It catches a replacement with overlapping cut-outs, not self-intersection or the quality of the deformation.
+- An optional `replays` comparison runs two packed state-machine input sequences. Example: `{"id":"no-restart","baseline":[["greet",120]],"candidate":[["greet",120],["greet",820]],"throughMs":2200,"requireState":{"layer":"reaction","state":"greet","atMs":500}}`. Each input is a declared trigger and machine time in milliseconds. The build checks both sides reach the expected state at that time, then compares sampled states and motion channels, including exact input times. Use the contract for behaviours that should be identical, such as ignoring a second tap mid-greet; not for actions that should interrupt or restart. The check does not compare device timing or judge the art.
+- A valid rig contract reports independent findings together in `problems`; use `inspectArgv` on failing poses and replays to render around the reported time. Malformed contracts or unreadable inputs still stop immediately.
+- These gates check declared art and motion properties, not anatomy, style, universal physics, all possible blends, or device frame timing. The receipt reports budgets, sample counts and worst poses. Current checks use integer natural artboards up to 1024×1024 and embedded image resources.
 
 See [app playback and the count-up recipe](app.md#packed-motion-and-skia-canvas) for `setOnUI`, `MotionPicture`, and font limits.
 

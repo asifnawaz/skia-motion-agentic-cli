@@ -85,3 +85,31 @@ test('causal-chain: register and chain are authoring-only; pack drops them', asy
   const packed = readFileSync((await execute(['asset', 'pack', file], cwd)).file, 'utf8');
   assert.ok(!packed.includes('"register"') && !packed.includes('"chain"'));
 });
+
+test('causal-chain: a prop moving on time is not enough if the striker misses it', async () => {
+  const make = (offset) => {
+    const scene = chest();
+    scene.artboard.nodes[0].points = { catchPin: { x: 0, y: -30 } };
+    scene.artboard.nodes[1].points = { lidPin: { x: offset, y: 0 } };
+    scene.chain.beats[0].contacts.knock = { at: 'end', from: 'catchPin', to: 'lidPin', maxDistance: 1 };
+    return scene;
+  };
+  const touching = await check(make(0));
+  assert.equal(touching.ok, true, touching.error);
+  assert.equal(touching.chain.contacts[0].distance, 0);
+  const miss = await check(make(40));
+  assert.match(miss.error, /physical contact shake@knock misses by 40 artboard points at 580 ms/);
+  assert.deepEqual(miss.chain.beats, touching.chain.beats);
+  assert.equal(miss.chain.contacts[0].passed, false);
+});
+
+test('causal-chain rejects a disconnected loop even if one beat is an eligible root', async () => {
+  const scene = chest();
+  scene.chain.beats[1].cause = 'coins@sync';
+  scene.chain.beats[1].contacts.sync = 820;
+  scene.chain.beats[2].cause = 'lid@sync';
+  scene.chain.beats[2].contacts.sync = 600;
+  const result = await check(scene);
+  assert.match(result.error, /causal loop: lid → coins → lid/);
+  assert.equal(result.problems.filter(({ cycle }) => cycle).length, 1);
+});

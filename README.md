@@ -281,6 +281,7 @@ configuration, including `skia-motion.json`.
 - Preview video uses Remotion and FFmpeg. Resizing embedded images also uses FFmpeg.
 
 Run `npm test` for unit tests or `npm run test:e2e` for CLI and render flows.
+To require the optional real Onetake parity tests in CI, set `SKAC_ONETAKE_SOURCE=/path/to/onetake/lib/motion.js` to the source pinned in `src/libs.js` and keep its original `LICENSE` in the Onetake root. An explicitly provided missing fixture fails instead of silently skipping. Local tests do not download or vendor the library. The Node 22 CI job stages the pinned source and licence explicitly before running the suite.
 Run `npm run pack:runtime -- <directory>` to build the standalone player tarball.
 Run `npm run readme:media` to redraw this page's animations from the samples (needs FFmpeg).
 See [Contributing](CONTRIBUTING.md) and [Changelog](CHANGELOG.md).
