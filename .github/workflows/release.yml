@@ -1,11 +1,19 @@
 name: release
 on:
-  workflow_run:
-    workflows: [ci]
-    branches: [main]
-    types: [completed]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview the version and release notes without publishing
+        type: boolean
+        required: true
+        default: true
+
+concurrency:
+  group: skac-release-main
+  cancel-in-progress: false
 
 permissions:
+  actions: read
   contents: write
   issues: write
   pull-requests: write
@@ -13,38 +21,42 @@ permissions:
 
 jobs:
   release:
-    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' }}
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.publish.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
       - run: npm ci || npm install
-      - name: Publish the CLI and GitHub release
+      - name: Preview or publish the CLI and GitHub release
         id: publish
         run: |
+          node scripts/check-release-ci.js
           node --input-type=module <<'JS'
           import { appendFileSync } from 'node:fs';
           import semanticRelease from 'semantic-release';
 
-          const result = await semanticRelease();
-          if (result) {
+          const dryRun = process.env.RELEASE_DRY_RUN !== 'false';
+          const result = await semanticRelease({ dryRun });
+          if (!dryRun && result) {
             appendFileSync(process.env.GITHUB_OUTPUT, `version=${result.nextRelease.version}\n`);
           }
           JS
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_DRY_RUN: ${{ inputs.dry_run }}
 
   dispatch-runtime:
     needs: release
-    if: ${{ needs.release.outputs.version != '' }}
+    if: ${{ !inputs.dry_run && needs.release.outputs.version != '' }}
     runs-on: ubuntu-latest
     permissions:
       actions: write
