@@ -23,8 +23,16 @@ Files: required. <why>; run skac asset migrate <file> before upgrading the runti
 
 "required" goes with a new format major (`skac.asset/2`), a registered migration step and `BREAKING CHANGE:`.
 
-On every push to `main`, once CI passes, semantic-release reads the commits since the last
-tag, picks the version, updates CHANGELOG.md, tags, publishes to npm and creates the GitHub release.
+Merging to `main` runs CI but does not publish. Queue several PRs on `main`, then open
+**Actions → release → Run workflow** on `main` after its push CI is green.
+
+- Leave **dry_run** on to preview the next version and release notes. It does not publish the CLI,
+  tag the commit, or dispatch the runtime publish.
+- When ready, run again with **dry_run** off. Semantic-release includes all unreleased commits since
+  the last tag in one version, publishes the CLI and GitHub release, then hands that same version to
+  the runtime publisher.
+- If `main` moved or its latest push CI is not green, the workflow stops. Re-run it on the current
+  `main` after CI completes. No `next` branch or prerelease is needed to batch stable changes.
 
 ## Tests
 
