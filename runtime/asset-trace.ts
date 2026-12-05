@@ -1,5 +1,7 @@
+import { referenceAssetClips } from '../src/asset-reference';
+import { nativeAssetClips } from './asset-native';
 import { advance, compile, pose, settled, simulatedClock, start, writeProblem, type Literal, type MachineEvent, type StateEntry, type Write } from '../templates/motion/machine';
-import { assetClips, assetMarkerEvents, assetTextNodes, parseAsset, type AssetMarkerEvent, type AssetNode, type AssetTextNode, type MotionAsset } from './asset';
+import { assetMarkerEvents, assetTextNodes, parseAsset, type AssetMarkerEvent, type AssetNode, type AssetTextNode, type MotionAsset } from './asset';
 
 import { assetPoints, hasAssetPoints, type ArtboardPoint, type AssetViewport } from './asset-attachments';
 
@@ -7,7 +9,7 @@ export { assetPoints, measureAttachments } from './asset-attachments';
 export { assetInkBoxes, declaredText, INK_ALPHA, shownText } from './asset-bounds';
 import { shownText } from './asset-bounds';
 export { parseAsset };
-export { assetClips, assetTextNodes, parseAssetFile, parseAssetSource, resolveAssetFonts, selectArtboard } from './asset';
+export { assetTextNodes, parseAssetFile, parseAssetSource, resolveAssetFonts, selectArtboard } from './asset';
 export { ASSET_FORMAT, assetMinor, hasFontHeader, MAX_ASSET_BYTES, MAX_ASSET_SOURCE_BYTES, usedAssetImages } from './asset';
 export { decodeBinaryAsset, encodeBinaryAsset, isBinaryAsset, mapFileResources, resourceDataUri } from './asset-binary';
 export { imageFileSize } from './asset-image';
@@ -93,6 +95,11 @@ export function sparseBlendWarnings(asset: MotionAsset) {
     }
   }
   return warnings;
+}
+
+// Native alternatives are exposed here for host parity and benchmarks only.
+export function assetClips(asset: Pick<MotionAsset, 'clips'>, backend: 'typescript' | 'native' | 'native-buffer' = 'typescript') {
+  return backend === 'typescript' ? referenceAssetClips(asset) : nativeAssetClips(asset, backend === 'native-buffer');
 }
 
 export function traceAsset(asset: MotionAsset, times: number[], events: MachineEvent[], reduced: boolean, viewport?: AssetViewport) {

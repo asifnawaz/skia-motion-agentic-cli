@@ -80,6 +80,13 @@ For offline Remotion renders, keep using the CLI's video workflow with its own p
 
 ## Play an asset in React Native or Expo
 
+**Check the installed runtime before upgrading.** The native-only candidate in this
+checkout requires a compiled C++ sampler and host installation before app asset loads.
+That is not a claim about the package currently on npm. Existing `.skmotion` files
+do not need repacking for the sampler swap. The CLI browser preview remains separate.
+[Upgrade and rollback checklist](docs/upgrade.md)
+
+
 Install `skia-motion-runtime` in your React Native or Expo app. The runtime contains the player,
 with React, React Native, Skia, Reanimated and Worklets supplied by the app.
 [Runtime package on npm](https://www.npmjs.com/package/skia-motion-runtime)
@@ -190,6 +197,9 @@ React Native layout for screen-level rows and columns.
 ```sh
 npx skills add asifnawaz/skia-motion-agentic-cli
 ```
+
+When pinning a CLI release, use the skill bundled with that exact install or pin its Git tag.
+[Version-matched skill setup](docs/upgrade.md#migrate-an-asset-only-when-the-format-requires-it)
 
 ### Check animated relationships before rendering
 

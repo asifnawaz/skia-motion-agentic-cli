@@ -9,6 +9,8 @@ For app motion, start with an editable `.motion.json` scene, ship a packed `.skm
 
 Check `skac --version`, `skac asset`, `skac asset guide` and the app's installed `skia-motion-runtime` version before judging feature availability. A local build can have commands absent from the npm release. Read the guide returned by the installed CLI and test the packed file.
 
+For upgrades, inspect the installed runtime `package.json` and lockfile, not GitHub main. Use `skac docs upgrade` if listed. A manifest with `skacRuntime.trackSampler="cpp-indexed"` and `nativeBinding="manual-jsi"` means a native rebuild and app-owned synchronous JSI installation **before** asset load or preload. Remove obsolete `trackSampler` arguments on that candidate; do not invent an installer, promise autolinking, or add a TypeScript playback fallback. Do not infer native support when the marker is absent. The TypeScript API/types and CLI-only browser preview remain. The preview does not use the app package. If a React Native Web entry point imports the app package, keep its last working pin and test this candidate in a separate Android variant. A preview or a passing host benchmark is not proof of Android or iOS playback. A sampler-only upgrade does not change `.skmotion` format; keep the same file and test the installed app. Prefer the skill shipped with the exact pinned CLI, not an unpinned repository copy.
+
 ## Packed motion for mobile apps
 
 1. Read `skac asset guide workflow` and `skac asset guide format`. For new artwork, start from `skac asset sample versus-hud` or `skac asset sample sprout` and edit the resulting `.motion.json`. Define app inputs and test their normal, interrupted, and repeated transitions with `skac asset trace`.

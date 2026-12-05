@@ -147,7 +147,9 @@ test('production Worklets transform preserves asset tracks, marker crossings and
   asset.artboard.nodes[0].feather = 5;
   asset.artboard.nodes[1].anchor = { x: 'left' };
   asset.artboard.nodes[1].clip = [['M', -40, -150], ['L', 'lightX', -150], ['L', 'lightX', 20], ['Z']];
-  const clips = runtime.assetClips(asset);
+  const { referenceAssetClips } = load('src/asset-reference.ts',
+    { '../templates/motion/motion': motion }, 'production');
+  const clips = referenceAssetClips(asset);
   assert.equal(typeof clips.correct.play.__workletHash, 'number');
   const compiled = core.compile(asset.machine, clips);
   const clock = (_name, t) => t;

@@ -102,7 +102,8 @@ const topics = {
       'Each release note says what it means for existing files: no change, optional (skac asset migrate adds something new), or required (a new major).',
     ],
     steps: [
-      'Run skac asset migrate <file> --dry-run first. A file that is current needs nothing.',
+      'A runtime sampler upgrade does not change the packed file format. Check the installed runtime manifest and read skac docs upgrade before rebuilding an app.',
+      'Run skac asset migrate <file> --dry-run first when changing file format. A file that is current needs nothing.',
       'Keep the current packed asset and record the CLI and runtime versions before updating a React Native or Expo app.',
       'Run asset check on the existing packed file. Read warnings even when ok is true. Check each artboard in a bundle with --artboard.',
       'Replay the same commands and millisecond samples with both CLI versions. Include the first, middle, and last frame of each affected transition. Open both previews and test the exact file with the new native runtime.',
@@ -173,6 +174,11 @@ const topics = {
     machine: { inputs: ['boolean', 'number', 'enum', 'trigger', 'string'], triggerCondition: ['reload'], thresholdCondition: ['health', '<=', 0.25], afterClip: { from: 'reloading', to: 'ready', exit_at: 1 } },
   },
   playback: {
+    upgrade: [
+      'Inspect the installed runtime manifest, not this CLI version alone; see skac docs upgrade.',
+      'skacRuntime.trackSampler=cpp-indexed requires the app to install the indexed C++ JSI binding before loading assets and rebuild its native app. No TypeScript sampler fallback.',
+      'asset preview runs the CLI browser reference renderer. It does not prove native app playback.',
+    ],
     clock: { name: 'beat', settings: { step_hz: 60 }, layer: { clock: 'beat' } },
     runtime: [
       'Pass clocks={{ beat: hostTimeMs }} to MotionPlayer. The clock is a Reanimated shared value in milliseconds. A state starts its clip from the clock value at entry.',

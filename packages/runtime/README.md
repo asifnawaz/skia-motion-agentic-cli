@@ -87,3 +87,42 @@ available while the prepared file is in use. An embedded fallback is optional an
 required slot produces a load error. Run `skac asset guide font-slots` for the authoring recipe.
 
 [Project and examples](https://github.com/asifnawaz/skia-motion-agentic-cli) · [Release notes](https://github.com/asifnawaz/skia-motion-agentic-cli/releases)
+
+## Native playback candidate
+
+The npm package manifest for a native-only build advertises
+`skacRuntime.trackSampler: "cpp-indexed"`, `nativeBinding: "manual-jsi"`, and
+`typescriptSamplerFallback: false`. Inspect the installed package: local tarballs
+can carry the same version as a published build. No marker does not prove native
+support.
+
+The app runtime in this candidate requires the indexed C++ track sampler. The previous
+`trackSampler` option and JavaScript fallback are gone; asset preparation reports a
+missing or outdated native binding instead. Existing `.skmotion` files, asset options,
+state-machine APIs and draw APIs remain unchanged. The CLI's standalone HTML preview
+uses its own offline reference sampler. This is not a React Native Web or Expo Go runtime.
+If your browser app imports this package (including `preloadMotionAsset` after
+CanvasKit setup), keep that app on its last working package pin. Test the candidate
+in a separate native development variant. Passing the CLI preview does not validate
+an upgrade of a shared app dependency.
+
+A custom React Native native build compiles the shipped C++ sampler and JSI adapter,
+links React Native JSI, and calls `skac::installTrackSampler(runtime)` before preparing
+motion assets. For Android CMake, add the shipped `runtime/native` directory as a
+subdirectory with `SKAC_WITH_JSI=ON` and link `skac_track_sampler`. The app owns
+installation; the sources are not auto-linked. An iOS native target would similarly
+need the shipped sources and `-ffp-contract=off`; the iOS path has not been verified.
+The state machine and rendering have not moved to C++ in this candidate.
+
+For an upgrade, keep the old runtime and binary as a rollback pair. Pin the
+candidate and rebuild the native app; Metro or OTA alone cannot add the binding.
+A missing binding means check app startup and installation order. An outdated
+binding means rebuild the binary with the candidate adapter. Neither requires
+repacking your existing `.skmotion` files. Verify a cold launch and real playback
+on each supported platform before removing the old build.
+
+Use `npm run test:native-sampler` in the Skac repo to compare the real C++ core against the
+TypeScript reference with the bundled fixtures. The test needs a C++17 compiler and Node
+headers (`CXX` / `SKAC_NODE_HEADERS` can override discovery). Optionally pass a local pack
+with `npm run test:native-sampler -- /path/to/file.skmotion`. This test uses a Node binding,
+not a React Native integration test or a phone rendering benchmark.

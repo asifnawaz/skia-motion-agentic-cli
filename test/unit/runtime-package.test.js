@@ -41,6 +41,13 @@ test('the released player installs without CLI dependencies and its app imports 
     assert.equal(manifest.version, cli.version);
     assert.deepEqual(manifest.exports, definition.exports);
     assert.equal(manifest.private, undefined);
+    assert.deepEqual(manifest.skacRuntime, {
+      trackSampler: 'cpp-indexed',
+      nativeBinding: 'manual-jsi',
+      typescriptSamplerFallback: false,
+    });
+    assert.ok(lock.packages['node_modules/skia-motion-runtime'].integrity);
+    assert.ok(!manifest.files.some((file) => file.includes('asset-reference')));
     assert.deepEqual(manifest.peerDependencies, { ...cli.peerDependencies, ...definition.peerDependencies });
     assert.equal(manifest.bin, undefined);
 

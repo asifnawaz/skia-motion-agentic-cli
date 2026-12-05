@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import test from 'node:test';
+import test, { before, after } from 'node:test';
 import { build } from 'esbuild';
+import { installSamplerTestFixture } from './native-sampler-fixture.js';
+
+let removeSampler;
+before(() => { removeSampler = installSamplerTestFixture(); });
+after(() => { removeSampler?.(); });
 
 // runtime/mobile.tsx bundled with its imports stubbed, as mobile-layout.test.js does: React Native is not installed here.
 const source = readFileSync(new URL('../../templates/assets/game-hud.json', import.meta.url), 'utf8');

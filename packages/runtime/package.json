@@ -3,6 +3,11 @@
   "private": true,
   "description": "React Native and Expo player for interactive .skmotion assets",
   "type": "module",
+  "skacRuntime": {
+    "trackSampler": "cpp-indexed",
+    "nativeBinding": "manual-jsi",
+    "typescriptSamplerFallback": false
+  },
   "main": "./runtime/mobile.tsx",
   "types": "./runtime/mobile.tsx",
   "exports": {
@@ -29,6 +34,7 @@
     "runtime/asset-image.ts",
     "runtime/asset-layout.ts",
     "runtime/asset-load.ts",
+    "runtime/asset-native.ts",
     "runtime/asset-ink.ts",
     "runtime/asset-mesh.ts",
     "runtime/asset-unicode.ts",
@@ -40,6 +46,11 @@
     "runtime/index.ts",
     "runtime/machine-schema.d.ts",
     "runtime/machine-schema.js",
+    "runtime/native/CMakeLists.txt",
+    "runtime/native/track_sampler.h",
+    "runtime/native/track_sampler.cc",
+    "runtime/native/track_sampler_jsi.h",
+    "runtime/native/track_sampler_jsi.cc",
     "runtime/mobile.tsx",
     "runtime/useMachine.ts",
     "runtime/useMotionAsset.ts",

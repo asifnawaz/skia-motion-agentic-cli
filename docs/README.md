@@ -12,6 +12,8 @@ Read any topic below with `skac docs <topic>`. The topic is the file name withou
 `docs --search <text>` lists each line, in every topic, that mentions the text.
 Topics a project adds through the `docs` list in `skia-motion.json` appear too.
 
+For runtime changes and agent setup, see [upgrade.md](upgrade.md) or run `skac docs upgrade`.
+
 ## Pack an interactive asset
 
 ```sh
