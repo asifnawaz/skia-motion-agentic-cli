@@ -1,4 +1,5 @@
-import { assetClips, parseDrawableAsset, resolveAssetFonts } from '../runtime/asset';
+import { referenceAssetClips } from './asset-reference';
+import { parseDrawableAsset, resolveAssetFonts } from '../runtime/asset';
 import type { AssetResource } from '../runtime/asset-binary';
 import { decodeBase64 } from '../runtime/base64';
 import { assetSVG } from '../runtime/asset-svg';
@@ -37,7 +38,7 @@ fontStyles.textContent = Object.entries(fonts).map(([name, uri]) =>
 ).join('');
 document.head.append(fontStyles);
 const drawing = { ...asset, images, fonts: undefined, fontLicenses: undefined, audio: undefined };
-const clips = assetClips(asset);
+const clips = referenceAssetClips(asset);
 const machine = compile(asset.machine, clips);
 const clock = simulatedClock(asset.machine);
 const stage = element('stage');

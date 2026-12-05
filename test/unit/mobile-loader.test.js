@@ -40,10 +40,33 @@ test('loading binary audio encodes each shared resource once and preserves cue n
   write(join(cwd, 'scene.motion.json'), JSON.stringify(scene));
   const { file } = execute(['asset', 'pack', 'scene.motion.json', '--format=binary'], cwd);
   const { loadMotionAsset } = module.exports;
-  assert.deepEqual(loadMotionAsset(readFileSync(file)).audio, scene.audio);
-  assert.deepEqual(encoded, ['UklGRgAAAABXQVZF', 'UklGRgAAAABXQVZF']);
-  assert.deepEqual(loadMotionAsset(JSON.stringify(scene)).audio, scene.audio);
-  assert.equal(encoded.length, 2);
+  assert.throws(() => loadMotionAsset(readFileSync(file)), /not installed/);
+  globalThis.__skacCreateTrackSamplerV1 = () => ({ sample: () => ({}) });
+  assert.throws(() => loadMotionAsset(readFileSync(file)), /updated native binding/);
+
+  let prepares = 0;
+  globalThis.__skacCreateTrackSamplerV1 = (names) => {
+    prepares++;
+    return {
+      sample: () => { throw new Error('legacy native object path must not be used'); },
+      sampleInto: (ms, buffer) => { new Float64Array(buffer).fill(ms + names.length); },
+    };
+  };
+  try {
+    const asset = loadMotionAsset(readFileSync(file));
+    assert.deepEqual(asset.audio, scene.audio);
+    assert.deepEqual(encoded, ['UklGRgAAAABXQVZF', other.split(',')[1]]);
+    assert.equal(prepares, Object.keys(asset.clips).length);
+    const clip = Object.values(asset.clips).find(c => Object.keys(c.play(10).channels).length > 0);
+    assert.ok(clip);
+    const earlier = clip.play(10).channels;
+    const later = clip.play(20).channels;
+    assert.ok(Object.keys(earlier).every(k => later[k] - earlier[k] === 10));
+    assert.deepEqual(loadMotionAsset(JSON.stringify(scene)).audio, scene.audio);
+    assert.equal(encoded.length, 2);
+  } finally {
+    delete globalThis.__skacCreateTrackSamplerV1;
+  }
 });
 
 test('asset loading shares pending resources, aborts released sources, and ignores late results', async () => {
@@ -237,4 +260,25 @@ test('preloadMotionAssets keeps files ready for players mounted later, until rel
   await setImmediate();
   assert.notEqual(use(later, source('reward'), { artboard: 'wide' }).asset, reward);
   later.cleanup();
+});
+
+test('preload failure is not cached, so installation can be followed by a retry', async () => {
+  let installed = false;
+  const module = { exports: {} };
+  new Function('module', 'require', bundle)(module, (name) => ({
+    './asset-load': {
+      async preloadMotionAsset(text) {
+        if (!installed) throw new Error('Skac C++ playback binding is not installed');
+        return { text };
+      },
+    },
+  })[name] ?? {});
+  const { preloadMotionAssets } = module.exports;
+  const first = preloadMotionAssets(['same-pack']);
+  await assert.rejects(first.ready, /binding is not installed/);
+  installed = true;
+  const second = preloadMotionAssets(['same-pack']);
+  assert.deepEqual(await second.ready, [{ text: 'same-pack' }]);
+  first.release();
+  second.release();
 });
