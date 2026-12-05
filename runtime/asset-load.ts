@@ -1,5 +1,6 @@
 import type { SkImage } from 'react-native-skia';
-import { assetClips, bindAssetPalette, parseDrawableAsset, type MotionAsset } from './asset';
+import { bindAssetPalette, parseDrawableAsset, type MotionAsset } from './asset';
+import { nativeAssetClips } from './asset-native';
 import { resourceDataUri, type MotionAssetData, type ResourceBytes } from './asset-binary';
 import { decodeAssetImages, prepareAssetDrawing, rebindAssetMeshShaders, type AssetFontSlots, type AssetImages, type DrawableAsset } from './asset-draw';
 
@@ -11,7 +12,7 @@ export type LoadedMotionAsset = Readonly<{
   markers: MotionAsset['markers'];
   drawing: DrawableAsset;
   images: AssetImages;
-  clips: ReturnType<typeof assetClips>;
+  clips: ReturnType<typeof nativeAssetClips>;
   semantics?: MotionAsset['semantics'];
   audio?: MotionAsset['audio'];
 }>;
@@ -27,6 +28,7 @@ export type MotionPrepareOptions = {
 
 export function loadMotionAsset(source: MotionAssetData, { artboard, imageSlots, fontSlots, palette }: MotionPrepareOptions = {}): LoadedMotionAsset {
   const asset = bindAssetPalette(parseDrawableAsset(source, artboard), palette);
+  const clips = nativeAssetClips(asset);
   const images = decodeAssetImages(asset, imageSlots);
   let audio: LoadedMotionAsset['audio'];
   if (asset.audio) {
@@ -39,7 +41,7 @@ export function loadMotionAsset(source: MotionAssetData, { artboard, imageSlots,
     markers: asset.markers,
     drawing: prepareAssetDrawing(asset, images, fontSlots),
     images,
-    clips: assetClips(asset),
+    clips,
     semantics: asset.semantics,
     audio,
   };

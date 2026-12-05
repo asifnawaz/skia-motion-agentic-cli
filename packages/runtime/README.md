@@ -82,8 +82,53 @@ for motion data and embedded resources, including fonts.
 
 For an asset that declares host font slots, supply the app’s loaded Skia typefaces during
 preparation, for example `loadMotionAsset(bytes, { fontSlots: { Counter: counterTypeface } })`.
-The same options work with `useMotionAsset` and `useExpoMotionAsset`. Keep borrowed faces
+The same options work with `useMotionAsset` and `useExpoMotionAsset`. On web, name
+the font family on each text node and supply the matching host typeface for
+host-only assets; do not rely on a system font fallback. Keep borrowed faces
 available while the prepared file is in use. An embedded fallback is optional and a missing
 required slot produces a load error. Run `skac asset guide font-slots` for the authoring recipe.
 
 [Project and examples](https://github.com/asifnawaz/skia-motion-agentic-cli) · [Release notes](https://github.com/asifnawaz/skia-motion-agentic-cli/releases)
+
+## Upgrade to C++ playback
+
+A C++-enabled runtime package advertises
+`skacRuntime.trackSampler: "cpp-indexed"`, `nativeBinding: "manual-jsi"`, and
+`typescriptSamplerFallback: false`. Inspect the installed package: local tarballs
+can carry the same version as a published build. No marker does not prove native
+support.
+
+This app runtime requires the indexed C++ track sampler. The previous
+`trackSampler` option and JavaScript fallback are gone; asset preparation reports a
+missing or outdated native binding instead. Existing `.skmotion` files, asset options,
+state-machine APIs and draw APIs remain unchanged. The CLI's standalone HTML preview
+uses its own offline reference sampler. Expo Go cannot load the native binding.
+
+If the installed manifest also advertises `webBinding: "wasm-indexed"`, Expo
+web selects the same C++ sampler compiled to WebAssembly. Initialise CanvasKit
+before importing the package and supply `fontSlots` for text. There is no JSI
+setup or additional sampler file to host. The package adds no npm dependencies
+for the browser sampler. Its browser-only modules are excluded from Metro's
+Android and iOS bundles. A strict Content Security Policy must permit Wasm
+compilation. The root and `/expo` loading APIs remain the same.
+
+A custom React Native native build compiles the shipped C++ sampler and JSI adapter,
+links React Native JSI, and calls `skac::installTrackSampler(runtime)` before preparing
+motion assets. For Android CMake, add the shipped `runtime/native` directory as a
+subdirectory with `SKAC_WITH_JSI=ON` and link `skac_track_sampler`. The app owns
+installation; the sources are not auto-linked. An iOS native target would similarly
+need the shipped sources and `-ffp-contract=off`; the iOS path has not been verified.
+Only track sampling moved to C++; the state machine and drawing APIs are unchanged.
+
+For an upgrade, keep the old runtime and binary as a rollback pair. Pin the
+new runtime and rebuild the native app; Metro or OTA alone cannot add the binding.
+A missing binding means check app startup and installation order. An outdated
+binding means rebuild the binary with the matching adapter. Neither requires
+repacking your existing `.skmotion` files. Verify a cold launch and real playback
+on each supported platform before removing the old build.
+
+Use `npm run test:native-sampler` in the Skac repo to compare the real C++ core against the
+TypeScript reference with the bundled fixtures. The test needs a C++17 compiler and Node
+headers (`CXX` / `SKAC_NODE_HEADERS` can override discovery). Optionally pass a local pack
+with `npm run test:native-sampler -- /path/to/file.skmotion`. This test uses a Node binding,
+not a React Native integration test or a phone rendering benchmark.

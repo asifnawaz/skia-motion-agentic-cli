@@ -1,5 +1,10 @@
 # Shipping motion to a React Native or Expo app
 
+If the installed package manifest advertises the indexed C++ sampler, install its
+native JSI binding before running the examples. Without it, asset loading fails
+rather than falling back to TypeScript. See [Upgrade Skia Motion](upgrade.md) to
+identify the installed build, configure a development app, and roll back safely.
+
 ## Packed motion and Skia Canvas
 
 For a self-contained HUD, reward, gesture response or character, author `.motion.json` and

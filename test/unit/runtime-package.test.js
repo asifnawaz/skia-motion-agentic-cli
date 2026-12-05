@@ -41,8 +41,23 @@ test('the released player installs without CLI dependencies and its app imports 
     assert.equal(manifest.version, cli.version);
     assert.deepEqual(manifest.exports, definition.exports);
     assert.equal(manifest.private, undefined);
+    assert.deepEqual(manifest.skacRuntime, {
+      trackSampler: 'cpp-indexed',
+      nativeBinding: 'manual-jsi',
+      webBinding: 'wasm-indexed',
+      typescriptSamplerFallback: false,
+    });
+    assert.ok(lock.packages['node_modules/skia-motion-runtime'].integrity);
+    assert.ok(!manifest.files.some((file) => file.includes('asset-reference')));
     assert.deepEqual(manifest.peerDependencies, { ...cli.peerDependencies, ...definition.peerDependencies });
     assert.equal(manifest.bin, undefined);
+    for (const field of ['dependencies', 'optionalDependencies']) {
+      assert.deepEqual(manifest[field] ?? {}, {}, 'the player must not install browser or CLI dependencies');
+    }
+    const browserFiles = ['asset-native.web.ts', 'expo.web.ts', 'track-wasm-bytes.ts'];
+    const browserBytes = browserFiles.reduce((total, file) =>
+      total + readFileSync(join(app, 'node_modules/skia-motion-runtime/runtime', file)).length, 0);
+    assert.ok(browserBytes <= 8 * 1024, `browser adapters add ${browserBytes} unpacked bytes; budget 8 KiB`);
 
     const bundled = buildSync({
       stdin: {
@@ -58,10 +73,29 @@ test('the released player installs without CLI dependencies and its app imports 
       bundle: true,
       format: 'esm',
       platform: 'neutral',
+      metafile: true,
       external: Object.keys(manifest.peerDependencies),
       write: false,
     });
     assert.match(bundled.outputFiles[0].text, /function loadMotionAsset\(/);
+    assert.match(bundled.outputFiles[0].text, /__skacCreateTrackSamplerV1/);
+    assert.doesNotMatch(bundled.outputFiles[0].text, /Skac browser sampler memory limit exceeded/);
+    const nativeInputs = Object.keys(bundled.metafile.inputs);
+    for (const file of browserFiles) {
+      assert.ok(!nativeInputs.some((entry) => entry.endsWith(`/${file}`)), `native resolved ${file}`);
+    }
+    const web = buildSync({
+      stdin: {
+        contents: `export { loadMotionAsset } from 'skia-motion-runtime';
+          export { useExpoMotionAsset } from 'skia-motion-runtime/expo';`,
+        resolveDir: app,
+      },
+      resolveExtensions: ['.web.tsx', '.web.ts', '.tsx', '.ts', '.js'],
+      jsx: 'automatic', bundle: true, format: 'esm', platform: 'browser',
+      external: Object.keys(manifest.peerDependencies), write: false,
+    }).outputFiles[0].text;
+    assert.match(web, /Skac browser sampler memory limit exceeded/);
+    assert.doesNotMatch(web, /__skacCreateTrackSamplerV1/);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
