@@ -1,3 +1,31 @@
+# [4.0.0](https://github.com/asifnawaz/skia-motion-agentic-cli/compare/v3.6.4...v4.0.0) (2026-12-05)
+
+
+* feat(runtime)!: use C++ playback on native and Expo web ([26d4b32](https://github.com/asifnawaz/skia-motion-agentic-cli/commit/26d4b32759664efffadf2df0b8f6e7704d03ae30))
+
+
+### Features
+
+* **cli:** verify packed Skia Motion assets in one build ([70f93fb](https://github.com/asifnawaz/skia-motion-agentic-cli/commit/70f93fbadbcef037201d6c9f9eabc0e08c5ffd92))
+
+
+### BREAKING CHANGES
+
+* Native apps must rebuild with the Skia Motion JSI
+binding before loading assets. Expo Go and OTA-only upgrades cannot add
+this binding. Remove any trackSampler option; there is no JavaScript
+sampler fallback. iOS device playback is not yet verified.
+
+Files: no change. Keep existing .skmotion files; no migration or repack is required.
+
+
+### Existing .skmotion files
+
+**No change.** Existing files play as before. No step is needed.
+
+* No change: use C++ playback on native and Expo web (26d4b32). Keep existing .skmotion files; no migration or repack is required.
+* No change: verify packed Skia Motion assets in one build (70f93fb)
+
 ## [3.6.4](https://github.com/asifnawaz/skia-motion-agentic-cli/compare/v3.6.3...v3.6.4) (2026-11-26)
 
 
