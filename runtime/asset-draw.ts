@@ -1,9 +1,11 @@
+import { repeatCount, repeatOffset } from './asset-repeat';
+import { fitFontSize, wordRanges } from './asset-words';
 import {
   BlendMode, BlurStyle, ClipOp, FilterMode, MipmapMode, PaintStyle, Skia, StrokeCap, StrokeJoin, TextAlign, TextDirection, TileMode, VertexMode,
   type SkCanvas, type SkData, type SkImage, type SkPaint, type SkParagraph, type SkPath, type SkRect, type SkRRect, type SkShader, type SkTypeface,
   type SkTypefaceFontProvider,
 } from 'react-native-skia';
-import { MAX_FEATHER, resolveAssetColor, resolveAssetFonts, usedAssetImages, type AssetNode, type AssetStroke, type AssetTextNode, type DrawableMotionAsset, type MotionAsset, type PathCommand } from './asset';
+import { MAX_FEATHER, resolveAssetColor, resolveAssetFonts, usedAssetImages, type AssetNode, type AssetBlend, type AssetStroke, type AssetTextNode, type DrawableMotionAsset, type LinearGradient, type MotionAsset, type PathCommand } from './asset';
 import type { AssetResource } from './asset-binary';
 import { fitAsset, fittedAnchorOffset, type AssetLayoutOptions } from './asset-layout';
 import { meshPinPosition, meshPosition, type MeshNode, type MeshPin } from './asset-mesh';
@@ -34,7 +36,12 @@ type DrawableNode =
   | (DrawableShape & { preparedPath?: SkPath; preparedPaint?: SkPaint; cacheKey?: string });
 
 type DrawableShape = Exclude<AssetNode, { kind: 'group' | 'mesh' | 'text' }>;
-type TextValues = Readonly<Record<string, string>>;
+type TextValues = Readonly<Record<string, string | number>>;
+function stringValue(values: TextValues, key: string): string {
+  'worklet';
+  const value = values[key];
+  return typeof value === 'string' ? value : '';
+}
 
 export type DrawableAsset = Pick<MotionAsset, 'channels'> & {
   artboard: Omit<MotionAsset['artboard'], 'nodes'> & { nodes: readonly DrawableNode[] };
@@ -204,6 +211,29 @@ function makePath(commands: readonly PathCommand[], channels: Channels, key?: st
   return next.path;
 }
 
+/** Set a linear shader without rebuilding it if its endpoints and stops have not changed. */
+function setLinearGradient(record: PaintRecord, light: LinearGradient, channels: Channels, alpha = 1): void {
+  'worklet';
+  const x1 = read(light.x1, channels);
+  const y1 = read(light.y1, channels);
+  const x2 = read(light.x2, channels);
+  const y2 = read(light.y2, channels);
+  const degenerate = x1 === x2 && y1 === y2;
+  const shaderKey = `linear|${x1}|${y1}|${x2}|${y2}|${light.colors.join('|')}|${light.positions?.join('|') ?? ''}`;
+  if (record.shaderKey !== shaderKey) {
+    record.shaderKey = shaderKey;
+    if (degenerate) {
+      record.paint.setShader(null);
+      record.paint.setColor(colorOf(light.colors[light.colors.length - 1]!));
+    } else {
+      const colors = light.colors.map((color) => colorOf(color));
+      record.paint.setColor(colorOf('#FFFFFF'));
+      record.paint.setShader(Skia.Shader.MakeLinearGradient({ x: x1, y: y1 }, { x: x2, y: y2 }, colors, light.positions ? [...light.positions] : null, TileMode.Clamp));
+    }
+  }
+  record.paint.setAlphaf(degenerate ? alpha * colorOf(light.colors[light.colors.length - 1]!)[3]! : alpha);
+}
+
 /**
  * A shape's fill paint. With a key (an animated node) the node keeps one paint and resets it each frame, remaking its blur and light only
  * when their values change: a picture records a copy of the paint it draws with, so reuse is safe and the UI thread allocates nothing.
@@ -223,16 +253,18 @@ function makePaint(node: DrawableShape, alpha: number, channels: Channels, palet
     const color = colorOf(resolveAssetColor(node.fill, palette));
     paint.setColor(color);
     paint.setAlphaf(alpha * color[3]!);
+  } else if (node.fill.kind === 'linear') {
+    setLinearGradient(record, node.fill, channels, alpha);
   } else {
     const light = node.fill;
     const x = read(light.x, channels);
     const y = read(light.y, channels);
     const radius = Math.max(0.001, read(light.radius, channels));
-    const shaderKey = `${x}|${y}|${radius}`;
+    const shaderKey = `radial|${x}|${y}|${radius}|${light.colors.join('|')}|${light.positions?.join('|') ?? ''}`;
     if (record.shaderKey !== shaderKey) {
       record.shaderKey = shaderKey;
       const colors = light.colors.map((color) => colorOf(color));
-      paint.setShader(Skia.Shader.MakeRadialGradient({ x, y }, radius, colors, null, TileMode.Clamp));
+      paint.setShader(Skia.Shader.MakeRadialGradient({ x, y }, radius, colors, light.positions ? [...light.positions] : null, TileMode.Clamp));
     }
     paint.setAlphaf(alpha);
   }
@@ -244,7 +276,8 @@ function preparePaint(node: DrawableShape, palette: Palette): SkPaint | undefine
   if (node.kind !== 'image') {
     if (typeof node.feather === 'string') return undefined;
     const light = node.fill;
-    if (!light || (typeof light !== 'string' && 'kind' in light && [light.x, light.y, light.radius].some((value) => typeof value === 'string'))) {
+    if (!light || (typeof light !== 'string' && 'kind' in light &&
+      (light.kind === 'linear' ? [light.x1, light.y1, light.x2, light.y2] : [light.x, light.y, light.radius]).some((value) => typeof value === 'string'))) {
       return undefined;
     }
   }
@@ -294,27 +327,33 @@ function paragraphKey(node: AssetTextNode & { cacheKey?: string }, text: string 
   let runs = '';
   if (typeof text === 'string') runs = text;
   else for (const [content, shown] of text) runs += (shown ? '\x01' : '\x02') + content;
-  return `${node.cacheKey}|${node.align ?? ''}|${node.direction ?? ''}|${node.maxLines ?? 1}|${node.fontFeatures?.length ?? 0}|${runs}`;
+  return `${node.cacheKey}|${node.fill}|${node.align ?? ''}|${node.direction ?? ''}|${node.maxLines ?? 1}|${node.fontFeatures?.length ?? 0}|${runs}`;
 }
 
 function layOut(
-  node: AssetTextNode, text: string | readonly (readonly [string, boolean])[], provider?: SkTypefaceFontProvider,
+  node: AssetTextNode, text: string | readonly (readonly [string, boolean])[], provider?: SkTypefaceFontProvider, uncapped = false,
 ): SkParagraph {
   'worklet';
   const builder = Skia.ParagraphBuilder.Make({
     textDirection: node.direction === 'rtl' ? TextDirection.RTL : TextDirection.LTR,
     textAlign: node.align === 'center' ? TextAlign.Center : node.align === 'end' ? TextAlign.End : TextAlign.Start,
-    maxLines: node.maxLines ?? 1,
-    ellipsis: '…',
+    ...(!uncapped && { maxLines: node.maxLines ?? 1, ellipsis: '…' }),
   }, node.fonts?.length ? provider : undefined);
   const runs = typeof text === 'string' ? [[text, true] as const] : text;
+  const gradient = node.gradient;
+  const foreground = gradient && cached(`text-gradient|${gradient.x1}|${gradient.y1}|${gradient.x2}|${gradient.y2}|${gradient.colors.join('|')}|${gradient.positions?.join('|') ?? ''}`, () => {
+    const record: PaintRecord = { paint: Skia.Paint() };
+    record.paint.setAntiAlias(true);
+    setLinearGradient(record, gradient, {});
+    return record.paint;
+  });
   for (const [content, shown] of runs) {
     if (!content) continue;
     builder.pushStyle({
       color: Skia.Color(shown ? node.fill : 'rgba(0,0,0,0)'), fontSize: node.fontSize,
       ...(node.fonts?.length ? { fontFamilies: [...node.fonts] } : {}),
       ...(node.fontFeatures?.length ? { fontFeatures: [...node.fontFeatures] } : {}),
-    });
+    }, shown ? foreground : undefined);
     builder.addText(content);
     builder.pop();
   }
@@ -328,12 +367,53 @@ function layOut(
  * digits' place in the line while it draws them itself).
  */
 function makeParagraph(
-  node: AssetTextNode, text: string | readonly (readonly [string, boolean])[], provider?: SkTypefaceFontProvider,
+  node: AssetTextNode & { cacheKey?: string }, text: string | readonly (readonly [string, boolean])[], provider?: SkTypefaceFontProvider,
 ): SkParagraph {
   'worklet';
-  return cached(paragraphKey(node, text), () => layOut(node, text, provider));
+  return cached(paragraphKey(node, text), () => {
+    if (node.minFontSize === undefined) return layOut(node, text, provider);
+    const fontSize = fitFontSize(node.fontSize, node.minFontSize, (size) =>
+      layOut({ ...node, fontSize: size }, text, provider, true).getLineMetrics().length <= (node.maxLines ?? 1));
+    return layOut({ ...node, fontSize }, text, provider);
+  });
 }
 
+
+/**
+ * Text shader coordinates are canvas-local in SkParagraph. Moving the canvas, rather than offsetting glyph positions through paint(),
+ * anchors a gradient to the paragraph origin across shims, nested transforms and animated text positions.
+ */
+function paintParagraph(canvas: SkCanvas, paragraph: SkParagraph, x: number, y: number, gradient: boolean): void {
+  'worklet';
+  if (!gradient) {
+    paragraph.paint(canvas, x, y);
+    return;
+  }
+  canvas.save();
+  canvas.translate(x, y);
+  paragraph.paint(canvas, 0, 0);
+  canvas.restore();
+}
+
+/** Paint the shape behind the glyphs from the same paragraph the learner sees. */
+function paintWordMark(canvas: SkCanvas, node: AssetTextNode & { cacheKey?: string }, paragraph: SkParagraph, text: string, channels: Channels, x: number, y: number): void {
+  'worklet';
+  const mark = node.wordMark;
+  if (!mark) return;
+  const index = read(mark.word, channels);
+  const alpha = Math.min(1, Math.max(0, read(mark.opacity, channels, 1)));
+  if (!alpha || !Number.isSafeInteger(index) || index < 0) return;
+  const key = node.cacheKey === undefined ? undefined : `word-range|${node.cacheKey}|${text}`;
+  const range = cached(key, () => wordRanges(text))[index];
+  if (!range) return;
+  const paint = cached(node.cacheKey === undefined ? undefined : `word-paint|${node.cacheKey}`, () => Skia.Paint());
+  const color = Skia.Color(mark.fill);
+  paint.setColor(color);
+  paint.setAlphaf(color[3]! * alpha);
+  for (const rect of paragraph.getRectsForRange(range[0], range[1])) {
+    if (rect.width > 0 && rect.height > 0) canvas.drawRect(Skia.XYWHRect(x + rect.x, y + rect.y, rect.width, rect.height), paint);
+  }
+}
 
 /** The baseline of a paragraph's first line, from its top. */
 function baselineOf(paragraph: SkParagraph): number {
@@ -365,7 +445,7 @@ function drawRoll(
 ): void {
   'worklet';
   const progress = read(node.roll.progress, channels);
-  const from = values[node.roll.from] ?? '';
+  const from = stringValue(values, node.roll.from);
   const x = read(node.x, channels);
   const y = read(node.y, channels);
   const styled = rollTextStyle(node);
@@ -451,7 +531,10 @@ function prepareNode(
 ): DrawableNode {
   if (node.kind === 'text') {
     const { text } = node;
-    if (typeof text === 'string') return { ...node, paragraph: makeParagraph(node, text, provider) };
+    if (typeof text === 'string') return {
+      ...node, paragraph: makeParagraph(node, text, provider),
+      ...((node.glow || node.wordMark || typeof node.opacity === 'string') && { cacheKey: `n${nextNodeKey++}` }),
+    };
     textBindings.add(text.value);
     if (node.roll) textBindings.add(node.roll.from);
     return { ...node, cacheKey: `n${nextNodeKey++}` };
@@ -461,8 +544,9 @@ function prepareNode(
     ? makePath(commands, {})
     : undefined;
   if (node.kind === 'group') {
+    if (node.repeat) textBindings.add(node.repeat.count.value);
     const { points: _points, ...drawing } = node;
-    return { ...drawing, preparedClip: prepared, ...((node.row || (node.clip && !prepared)) && { cacheKey: `n${nextNodeKey++}` }), children: node.children.map((child) =>
+    return { ...drawing, preparedClip: prepared, ...((node.row || node.repeat || node.blend || node.blur !== undefined || typeof node.opacity === 'string' || (node.clip && !prepared)) && { cacheKey: `n${nextNodeKey++}` }), children: node.children.map((child) =>
       prepareNode(child, images, shaders, shadersByImage, provider, textBindings, palette)) };
   }
   if (node.kind === 'mesh') {
@@ -750,11 +834,11 @@ function layoutRow(
   const children = node.children as unknown as readonly RowChild[];
   const { items, widest, bands } = rowItems(children, (value, fallback) => read(value, channels, fallback), (child, index, wide) => {
     const drawn = node.children[index] as AssetTextNode & { paragraph?: SkParagraph };
-    const text = wide ? row.plate!.widest! : typeof drawn.text === 'string' ? drawn.text : values[drawn.text.value] ?? '';
+    const text = wide ? row.plate!.widest! : typeof drawn.text === 'string' ? drawn.text : stringValue(values, drawn.text.value);
     if (drawn.roll && !wide) {
       // A rolling count is placed between its old value's ink and its new one's, so at rest it is placed by the value it shows.
       const styled = rollTextStyle(drawn);
-      const from = values[drawn.roll.from] ?? '';
+      const from = stringValue(values, drawn.roll.from);
       const inkOf = (value: string) => (value ? inkFor(styled, value, fonts) : undefined);
       return blendInk(inkOf(from), inkOf(text), rollWidthShare(from, text, read(drawn.roll.progress, channels), drawn.roll));
     }
@@ -764,9 +848,9 @@ function layoutRow(
     const key = paragraphKey(rollTextStyle(drawn), text);
     return cached(key === undefined ? undefined : `ink|${key}`, () => paragraphInk(paragraph, text, drawn, fonts));
   }, (index) => node.rowParts?.[index], Boolean(row.plate?.widest));
-  const { moves } = rowLayout(items, row.gap, align, rtl);
+  const { moves } = rowLayout(items, row.gap, align, rtl, row.wrap);
   if (row.plate) {
-    const box = plateBox(widest, bands, row.gap, align, rtl, row.plate.padding);
+    const box = plateBox(widest, bands, row.gap, align, rtl, row.plate.padding, row.wrap);
     const rect = Skia.XYWHRect(box[0], box[1], box[2] - box[0], box[3] - box[1]);
     const radius = Math.min(row.plate.radius ?? Infinity, (box[2] - box[0]) / 2, (box[3] - box[1]) / 2);
     const key = node.cacheKey;
@@ -786,46 +870,151 @@ function layoutRow(
   return { moves, paragraphs };
 }
 
+/** Composite a layer once so overlapping children do not become more opaque than their group. */
+function saveOpacityLayer(canvas: SkCanvas, alpha: number, key?: string, blend?: AssetBlend, sigma = 0): void {
+  'worklet';
+  const record = paintRecord(key === undefined ? undefined : `layer|${key}`);
+  const paint = record.paint;
+  paint.setAlphaf(alpha);
+  if (blend !== undefined) paint.setBlendMode(blend === 'screen' ? BlendMode.Screen
+    : blend === 'plus' ? BlendMode.Plus : blend === 'overlay' ? BlendMode.Overlay : BlendMode.Multiply);
+  if (record.blur !== sigma) {
+    if (sigma > 0) paint.setImageFilter(Skia.ImageFilter.MakeBlur(sigma, sigma, TileMode.Decal, null));
+    else if (record.blur) paint.setImageFilter(null);
+    record.blur = sigma;
+  }
+  canvas.saveLayer(paint);
+}
+
+function paintTextGlow(canvas: SkCanvas, node: AssetTextNode & { cacheKey?: string }, text: string, channels: Channels, x: number, y: number,
+  fonts?: SkTypefaceFontProvider,
+): void {
+  'worklet';
+  const glow = node.glow;
+  if (!glow || !text) return;
+  const alpha = Math.min(1, Math.max(0, read(glow.opacity, channels, 1)));
+  if (!alpha) return;
+  const sigma = Math.min(MAX_FEATHER, Math.max(0, read(glow.sigma, channels)));
+  const layer = alpha < 1 || sigma > 0;
+  if (layer) saveOpacityLayer(canvas, alpha, node.cacheKey === undefined ? undefined : `glow|${node.cacheKey}`, undefined, sigma);
+  makeParagraph({ ...node, fill: glow.color, gradient: undefined, cacheKey: node.cacheKey === undefined ? undefined : `glow|${node.cacheKey}` }, text, fonts).paint(canvas, x + read(glow.x, channels), y + read(glow.y, channels));
+  if (layer) canvas.restore();
+}
+
+type RepeatGroup = Extract<DrawableNode, { kind: 'group' }> & { repeat: NonNullable<Extract<AssetNode, { kind: 'group' }>['repeat']> };
+type RepeatPathRecord = { signature: string; path: SkPath };
+
+/** Batch a dense, non-overlapping flat-colour grid. Cache one geometry per node, not one per input count. */
+function drawDenseGrid(canvas: SkCanvas, node: RepeatGroup, count: number, channels: Channels, palette: Palette): boolean {
+  'worklet';
+  const shape = node.children[0];
+  const repeat = node.repeat;
+  if (count <= 64 || !shape || (shape.kind !== 'ellipse' && shape.kind !== 'roundRect')
+      || shape.blend || typeof shape.fill !== 'string' || shape.feather
+      || [shape.x, shape.y, shape.width, shape.height, shape.kind === 'roundRect' ? shape.radius : 0].some((value) => typeof value !== 'number')) return false;
+  const width = read(shape.width, channels), height = read(shape.height, channels);
+  const x0 = read(shape.x, channels), y0 = read(shape.y, channels);
+  const r = shape.kind === 'roundRect' ? Math.min(width / 2, height / 2, Math.max(0, read(shape.radius, channels))) : 0;
+  const alpha = Math.min(1, Math.max(0, read(shape.opacity, channels, 1)));
+  if (!alpha || width <= 0 || height <= 0) return true;
+  if ((repeat.columns > 1 && Math.abs(repeat.stepX) < width + 1)
+      || (count > repeat.columns && Math.abs(repeat.stepY) < height + 1)) return false;
+  const key = node.cacheKey === undefined ? undefined : `repeat-path|${node.cacheKey}`;
+  const signature = [count, repeat.columns, repeat.stepX, repeat.stepY, shape.kind, width, height, x0, y0, r].join('|');
+  const build = () => {
+    const builder = Skia.PathBuilder.Make();
+    for (let i = 0; i < count; i++) {
+      const [dx, dy] = repeatOffset(repeat, i);
+      const rect = Skia.XYWHRect(x0 + dx, y0 + dy, width, height);
+      if (shape.kind === 'ellipse') builder.addOval(rect);
+      else if (r > 0) builder.addRRect(Skia.RRectXY(rect, r, r));
+      else builder.addRect(rect);
+    }
+    return { signature, path: builder.detach() };
+  };
+  let record: RepeatPathRecord = cached(key, build);
+  if (record.signature !== signature) {
+    record = build();
+    const holder = globalThis as unknown as { __skiaMotionCache?: CacheStore };
+    if (key !== undefined) holder.__skiaMotionCache?.set(key, record);
+  }
+  canvas.drawPath(record.path, shape.preparedPaint ?? makePaint(shape, alpha, channels, palette, shape.cacheKey));
+  return true;
+}
+
 function drawNodes(
   canvas: SkCanvas, nodes: readonly DrawableNode[], channels: Channels, images: AssetImages, shaders: DrawShaders,
   values: TextValues, fonts: SkTypefaceFontProvider | undefined, palette: Palette, layout?: ReturnType<typeof fitAsset>,
 ): void {
   'worklet';
   for (const node of nodes) {
+    const alpha = Math.min(1, Math.max(0, read(node.opacity, channels, 1)));
     if (node.kind === 'group') {
+      if (!alpha) continue;
       const offset = fittedAnchorOffset(node.anchor, layout);
       canvas.save();
       canvas.translate(read(node.x, channels) + offset.x, read(node.y, channels) + offset.y);
       canvas.rotate(read(node.rotation, channels), 0, 0);
       canvas.scale(read(node.scaleX, channels, 1), read(node.scaleY, channels, 1));
       if (node.clip) canvas.clipPath(node.preparedClip ?? makePath(node.clip, channels, node.cacheKey), ClipOp.Intersect, true);
+      const sigma = Math.min(MAX_FEATHER, Math.max(0, read(node.blur, channels)));
+      const layer = alpha < 1 || sigma > 0 || node.blend !== undefined;
+      if (layer) saveOpacityLayer(canvas, alpha, node.cacheKey, node.blend, sigma);
       if (node.row) {
         const { moves, paragraphs } = layoutRow(canvas, node as RowGroup, channels, values, fonts, palette);
         node.children.forEach((child, index) => {
           canvas.save();
           canvas.translate(moves[index]![0], moves[index]![1]);
           const paragraph = paragraphs[index];
-          if (child.kind === 'text' && !child.roll && paragraph) paragraph.paint(canvas, read(child.x, channels), read(child.y, channels));
-          else drawNodes(canvas, [child], channels, images, shaders, values, fonts, palette);
+          if (child.kind === 'text' && !child.roll && paragraph) {
+            const childAlpha = Math.min(1, Math.max(0, read(child.opacity, channels, 1)));
+            if (childAlpha > 0) {
+              if (childAlpha < 1) saveOpacityLayer(canvas, childAlpha, child.cacheKey);
+              const x = read(child.x, channels);
+              const y = read(child.y, channels);
+              const content = typeof child.text === 'string' ? child.text : stringValue(values, child.text.value);
+              paintTextGlow(canvas, child, content, channels, x, y, fonts);
+              paintWordMark(canvas, child, paragraph, content, channels, x, y);
+              paintParagraph(canvas, paragraph, x, y, Boolean(child.gradient));
+              if (childAlpha < 1) canvas.restore();
+            }
+          } else drawNodes(canvas, [child], channels, images, shaders, values, fonts, palette);
           canvas.restore();
         });
+      } else if (node.repeat) {
+        const count = repeatCount(node.repeat, values[node.repeat.count.value]);
+        const dx = read(node.repeat.drift?.x, channels);
+        const dy = read(node.repeat.drift?.y, channels);
+        if (!drawDenseGrid(canvas, node as RepeatGroup, count, channels, palette)) for (let i = 0; i < count; i++) {
+          const [x, y] = repeatOffset(node.repeat, i, dx, dy);
+          canvas.save();
+          canvas.translate(x, y);
+          drawNodes(canvas, node.children, channels, images, shaders, values, fonts, palette);
+          canvas.restore();
+        }
       } else drawNodes(canvas, node.children, channels, images, shaders, values, fonts, palette);
+      if (layer) canvas.restore();
       canvas.restore();
       continue;
     }
     if (node.kind === 'text') {
-      const content = typeof node.text === 'string' ? node.text : values[node.text.value] ?? '';
+      if (!alpha) continue;
+      const content = typeof node.text === 'string' ? node.text : stringValue(values, node.text.value);
+      if (!content && !node.roll) continue;
+      if (alpha < 1) saveOpacityLayer(canvas, alpha, node.cacheKey);
       if (node.roll) {
         drawRoll(canvas, node as AssetTextNode & { roll: RollDrawing }, channels, values, fonts, content);
-        continue;
-      }
-      if (content) {
+      } else {
         const paragraph = node.paragraph ?? makeParagraph(node, content, fonts);
-        paragraph.paint(canvas, read(node.x, channels), read(node.y, channels));
+        const x = read(node.x, channels);
+        const y = read(node.y, channels);
+        paintTextGlow(canvas, node, content, channels, x, y, fonts);
+        paintWordMark(canvas, node, paragraph, content, channels, x, y);
+        paintParagraph(canvas, paragraph, x, y, Boolean(node.gradient));
       }
+      if (alpha < 1) canvas.restore();
       continue;
     }
-    const alpha = Math.min(1, Math.max(0, read(node.opacity, channels, 1)));
     if (node.kind === 'mesh') {
       const image = images[node.image];
       if (image && alpha) drawMesh(canvas, node, channels, image, alpha, shaders.mesh[node.image]);
@@ -843,8 +1032,10 @@ function drawNodes(
     if (!alpha) continue;
     if (node.kind === 'path') {
       const path = node.preparedPath ?? makePath(node.commands, channels, node.cacheKey);
+      if (node.blend) saveOpacityLayer(canvas, 1, node.cacheKey, node.blend);
       if (node.fill) canvas.drawPath(path, node.preparedPaint ?? makePaint(node, alpha, channels, palette, node.cacheKey));
       if (node.stroke) drawStroke(canvas, path, node.stroke, alpha, Math.min(MAX_FEATHER, read(node.feather, channels)), channels, palette, node.cacheKey);
+      if (node.blend) canvas.restore();
       continue;
     }
     if (node.kind === 'image') {
@@ -877,6 +1068,7 @@ function drawNodes(
     const w = read(node.width, channels);
     const h = read(node.height, channels);
     if (w <= 0 || h <= 0) continue;
+    if (node.blend) saveOpacityLayer(canvas, 1, node.cacheKey, node.blend);
     if (node.kind === 'ellipse') canvas.drawOval(rectOf(node.cacheKey, read(node.x, channels), read(node.y, channels), w, h).rect, paint);
     else {
       const radius = Math.min(w / 2, h / 2, Math.max(0, read(node.radius, channels)));
@@ -884,6 +1076,7 @@ function drawNodes(
       if (box.rrect) canvas.drawRRect(box.rrect, paint);
       else canvas.drawRect(box.rect, paint);
     }
+    if (node.blend) canvas.restore();
   }
 }
 

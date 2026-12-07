@@ -1,3 +1,4 @@
+import { repeatCount, repeatOffset } from './asset-repeat';
 import { anchorOffset, layoutAsset } from './asset-layout';
 import type { AssetNode, AssetTextNode, MotionAsset, PathCommand, Scalar } from './asset';
 import type { Literal } from '../templates/motion/machine';
@@ -13,6 +14,7 @@ export type TextExtent = {
   left: number; top: number; width: number; height: number; source: 'layout' | 'declared';
   /** The optical band (cap or x-height above the baseline) from top to bottom, when the text was laid out. */
   band?: readonly [number, number];
+  words?: readonly (readonly Box[])[];
 };
 export type InkEntry = {
   /** The node's place in the artboard, in the form `artboard.nodes[2].children[0]`. */
@@ -28,7 +30,8 @@ export type InkEntry = {
   circle?: { x: number; y: number; r: number };
   /** The shape's own opacity; groups and text are 1. */
   alpha: number;
-  text?: { value: string; source: TextExtent['source']; band?: readonly [number, number] };
+  rowBudget?: { lines: number; maxLines: number };
+  text?: { value: string; source: TextExtent['source']; band?: readonly [number, number]; words?: readonly (Box | undefined)[] };
 };
 type Transform = (x: number, y: number) => { x: number; y: number };
 
@@ -116,8 +119,8 @@ export function assetInkBoxes(
   };
   // A row moves each child by its layout (asset-ink.ts), from the same text ink and image parts the app measures.
   // A bound text in a row with a widest sample is centred on that sample's band (asset-ink.ts rowItems), so it is judged on it too.
-  type RowPlacing = { moves: [number, number][]; bands: (readonly [number, number] | undefined)[] };
-  const rowMoves = (node: Extract<AssetNode, { kind: 'group' }>, where: string, local: Transform, clip?: Box): RowPlacing => {
+  type RowPlacing = { moves: [number, number][]; bands: (readonly [number, number] | undefined)[]; lineCount: number };
+  const rowMoves = (node: Extract<AssetNode, { kind: 'group' }>, where: string, local: Transform, clip: Box | undefined, alpha: number): RowPlacing => {
     const row = node.row!;
     const rowBands: (readonly [number, number] | undefined)[] = [];
     const align = row.align ?? 'start';
@@ -149,15 +152,15 @@ export function assetInkBoxes(
       const child = node.children[index]!;
       return child.kind === 'image' && !asset.imageSlots?.[child.image] ? asset.imageInk?.[child.image] as Box | undefined ?? imageInk(child.image) : undefined;
     }, Boolean(row.plate?.widest));
-    const { moves } = rowLayout(items, row.gap, align, rtl);
+    const { moves, lineCount } = rowLayout(items, row.gap, align, rtl, row.wrap);
     if (row.plate) {
-      const plate = plateBox(widest, bands, row.gap, align, rtl, row.plate.padding);
-      const box = clipped(transformed(plate, local), clip);
-      entries.set(`${where}.children[plate]`, { where: `${where}.children[plate]`, kind: 'roundRect', box, alpha: 1, centre: local((plate[0] + plate[2]) / 2, (plate[1] + plate[3]) / 2) });
+      const plate = plateBox(widest, bands, row.gap, align, rtl, row.plate.padding, row.wrap);
+      const box = alpha >= INK_ALPHA ? clipped(transformed(plate, local), clip) : undefined;
+      entries.set(`${where}.children[plate]`, { where: `${where}.children[plate]`, kind: 'roundRect', box, alpha, centre: local((plate[0] + plate[2]) / 2, (plate[1] + plate[3]) / 2) });
     }
-    return { moves, bands: rowBands };
+    return { moves, bands: rowBands, lineCount };
   };
-  const visit = (nodes: readonly AssetNode[], parent: string, outer: Transform, clip?: Box, placing?: RowPlacing): Box | undefined => {
+  const visit = (nodes: readonly AssetNode[], parent: string, outer: Transform, clip?: Box, placing?: RowPlacing, parentAlpha = 1): Box | undefined => {
     const moves = placing?.moves;
     let all: Box | undefined;
     nodes.forEach((node, index) => {
@@ -167,9 +170,10 @@ export function assetInkBoxes(
       let box: Box | undefined;
       let centre: InkEntry['centre'];
       let circle: InkEntry['circle'];
-      let alpha = 1;
+      const alpha = parentAlpha * Math.min(1, Math.max(0, read(node.opacity, 1)));
       let text: InkEntry['text'];
       let own: Box | undefined;
+      let rowBudget: InkEntry['rowBudget'];
       if (node.kind === 'group') {
         const offset = anchorOffset(node.anchor, insetX, insetY);
         const x = read(node.x) + offset.x;
@@ -186,22 +190,56 @@ export function assetInkBoxes(
           const area = bounds && transformed(bounds, local);
           inner = area ? clipped(area, clip) ?? [0, 0, 0, 0] : [0, 0, 0, 0];
         }
-        const placing = node.row ? rowMoves(node, where, local, inner) : undefined;
-        box = union(node.row?.plate ? entries.get(`${where}.children[plate]`)?.box : undefined, visit(node.children, `${where}.children`, local, inner, placing));
+        const placing = node.row ? rowMoves(node, where, local, inner, alpha) : undefined;
+        if (placing && node.row?.wrap?.maxLines !== undefined) rowBudget = { lines: placing.lineCount, maxLines: node.row.wrap.maxLines };
+        if (!node.repeat) {
+          box = union(node.row?.plate ? entries.get(`${where}.children[plate]`)?.box : undefined, visit(node.children, `${where}.children`, local, inner, placing, alpha));
+        } else {
+          const repeat = node.repeat;
+          const name = repeat.count.value;
+          const count = repeatCount(repeat, values[name] ?? asset.machine.values?.[name]?.default);
+          if (count > 64) {
+            // Don't expand thousands of diagnostic entries per trace sample. Take the envelope of the
+            // complete rows and of the partial last row separately. An affine transform has corner extrema.
+            const leaf = `${where}.children[0]`;
+            const base = visit(node.children, `${where}.children`, local, undefined, undefined, alpha);
+            entries.delete(leaf);
+            if (base) {
+              const origin = local(0, 0);
+              const full = Math.floor(count / repeat.columns) * repeat.columns;
+              const corners = full ? [0, repeat.columns - 1, full - repeat.columns, full - 1] : [];
+              if (full < count) corners.push(full, count - 1);
+              for (const i of corners) {
+                const [x, y] = repeatOffset(repeat, i);
+                const at = local(x, y);
+                const dx = at.x - origin.x;
+                const dy = at.y - origin.y;
+                box = union(box, [base[0] + dx, base[1] + dy, base[2] + dx, base[3] + dy]);
+              }
+              box = clipped(box, inner);
+            }
+          } else for (let i = 0; i < count; i++) {
+            const [x, y] = repeatOffset(repeat, i, read(repeat.drift?.x), read(repeat.drift?.y));
+            box = union(box, visit(node.children, `${where}.repeat[${i}].children`, (px, py) => local(px + x, py + y), inner, undefined, alpha));
+          }
+        }
       } else if (node.kind === 'text') {
         const value = shownText(node, values, asset, channels);
         if (value) {
           const extent = textExtent(node, where, value);
           const x = read(node.x) + extent.left;
           const y = read(node.y) + extent.top;
-          box = clipped(transformed([x, y, x + extent.width, y + extent.height], transform), clip);
+          if (alpha >= INK_ALPHA) box = clipped(transformed([x, y, x + extent.width, y + extent.height], transform), clip);
           centre = transform(x + extent.width / 2, y + extent.height / 2);
           const measured = placing?.bands[index] ?? extent.band;
           const band = measured && [transform(x, read(node.y) + measured[0]).y, transform(x, read(node.y) + measured[1]).y] as const;
-          text = { value, source: extent.source, ...(band && { band }) };
+          const tx = read(node.x);
+          const ty = read(node.y);
+          const words = extent.words?.map((rects) => rects.reduce<Box | undefined>((area, [left, top, right, bottom]) =>
+            union(area, clipped(transformed([tx + left, ty + top, tx + right, ty + bottom], transform), clip)), undefined));
+          text = { value, source: extent.source, ...(band && { band }), ...(words && { words }) };
         }
       } else if (node.kind === 'mesh') {
-        alpha = read(node.opacity, 1);
         const points = node.vertices.map((vertex) => meshPosition(vertex, channels));
         const xs = points.map((p) => p.x);
         const ys = points.map((p) => p.y);
@@ -210,10 +248,9 @@ export function assetInkBoxes(
         for (const [name, pin] of Object.entries(node.pins ?? {})) {
           if (!pin.children) continue;
           const at = meshPinPosition(node, pin, channels);
-          box = union(box, visit(pin.children, `${where}.pins.${name}.children`, (px, py) => transform(at.x + px, at.y + py), clip));
+          box = union(box, visit(pin.children, `${where}.pins.${name}.children`, (px, py) => transform(at.x + px, at.y + py), clip, undefined, parentAlpha));
         }
       } else {
-        alpha = read(node.opacity, 1);
         const feather = 'feather' in node ? Math.max(0, read(node.feather)) : 0;
         let local: Box | undefined;
         if (node.kind === 'path') {
@@ -244,7 +281,7 @@ export function assetInkBoxes(
           }
         }
       }
-      entries.set(where, { where, kind: node.kind, box, alpha, ...(own && { own }), ...(centre && { centre }), ...(circle && { circle }), ...(text && { text }) });
+      entries.set(where, { where, kind: node.kind, box, alpha, ...(own && { own }), ...(centre && { centre }), ...(circle && { circle }), ...(text && { text }), ...(rowBudget && { rowBudget }) });
       all = union(all, box);
     });
     return all;

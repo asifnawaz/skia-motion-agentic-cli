@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { buildSync } from 'esbuild';
 import { prepare } from '../../scripts/pack-runtime.js';
@@ -10,7 +11,7 @@ import { prepare } from '../../scripts/pack-runtime.js';
 const cli = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
 const definition = JSON.parse(readFileSync(new URL('../../packages/runtime/package.json', import.meta.url), 'utf8'));
 
-test('the released player installs without CLI dependencies and its app imports bundle', () => {
+test('the released player installs without CLI dependencies and plays CLI packs in its web sampler', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'skac-runtime-test-'));
   try {
     const release = { cwd: directory, logger: { log() {} }, nextRelease: { version: '999.0.0' } };
@@ -46,6 +47,7 @@ test('the released player installs without CLI dependencies and its app imports 
       nativeBinding: 'manual-jsi',
       webBinding: 'wasm-indexed',
       typescriptSamplerFallback: false,
+      assetContainers: ["json", "skmo-v1", "skmo-v1-compact-tracks"],
     });
     assert.ok(lock.packages['node_modules/skia-motion-runtime'].integrity);
     assert.ok(!manifest.files.some((file) => file.includes('asset-reference')));
@@ -96,6 +98,46 @@ test('the released player installs without CLI dependencies and its app imports 
     }).outputFiles[0].text;
     assert.match(web, /Skac browser sampler memory limit exceeded/);
     assert.doesNotMatch(web, /__skacCreateTrackSamplerV1/);
+
+    // Bundle from the installed tarball, not the CLI's reference sampler.
+    const runtimeDir = join(app, 'node_modules/skia-motion-runtime/runtime');
+    const playback = buildSync({
+      stdin: {
+        contents: `import { parseAsset } from './asset';
+          import { nativeAssetClips } from './asset-native';
+          export const loadClip = (bytes) => nativeAssetClips(parseAsset(bytes)).slide;`,
+        resolveDir: runtimeDir,
+      },
+      resolveExtensions: ['.web.ts', '.ts', '.js'],
+      bundle: true, format: 'esm', platform: 'browser', write: false,
+    });
+    const { loadClip } = await import(`data:text/javascript;base64,${Buffer.from(playback.outputFiles[0].text).toString('base64')}`);
+    const scene = {
+      schema: 'skac.asset/1', name: 'Slide',
+      artboard: { width: 64, height: 64, nodes: [{ kind: 'ellipse', x: 'x', y: 2, width: 8, height: 8, fill: '#FFFFFF' }] },
+      channels: { x: 0 },
+      clips: { slide: { ms: 3000, tracks: { x: Array.from({ length: 301 }, (_, i) => [i * 10, i <= 150 ? i / 10 : (300 - i) / 10]) } } },
+      machine: { schema: 'skac.machine/1', layers: [{ name: 'main', entry: 'slide', states: { slide: { clip: 'slide' } } }] },
+    };
+    writeFileSync(join(app, 'slide.motion.json'), JSON.stringify(scene));
+    for (const [format, expectedFlag] of [['compact', 1], ['binary', 0], ['json', null]]) {
+      const flags = format === 'compact' ? [] : [`--format=${format}`];
+      const bin = new URL('../../bin/skac.js', import.meta.url);
+      const receipt = JSON.parse(execFileSync(process.execPath, [
+        fileURLToPath(bin), 'asset', 'pack', 'slide.motion.json', `--out=slide-${format}.skmotion`, ...flags,
+      ], { cwd: app, encoding: 'utf8' }));
+      assert.equal(receipt.format, format);
+      const bytes = readFileSync(join(app, `slide-${format}.skmotion`));
+      if (expectedFlag !== null) assert.equal(bytes[5], expectedFlag);
+      const clip = loadClip(bytes);
+      assert.equal(clip.ms, 3000);
+      // Include fractional frames, reverse seeks, and replay after the end.
+      for (const [ms, x] of [[0, 0], [105, 1.05], [1500, 15], [2045, 9.55], [3000, 0], [105, 1.05]]) {
+        const actual = clip.play(ms).channels.x;
+        assert.ok(Math.abs(actual - x) < 1e-12, `${format} at ${ms} ms: expected ${x}, got ${actual}`);
+      }
+    }
+
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

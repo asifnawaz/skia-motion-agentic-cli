@@ -1,18 +1,21 @@
 import { referenceAssetClips } from './asset-reference';
 import { parseDrawableAsset, resolveAssetFonts } from '../runtime/asset';
 import type { AssetResource } from '../runtime/asset-binary';
+import { createAudioCueCursor, type MotionAudioSyncCue } from '../runtime/audio-timeline';
 import { decodeBase64 } from '../runtime/base64';
 import { assetSVG } from '../runtime/asset-svg';
 import { advance, compile, pose, simulatedClock, start, writeProblem, type Literal, type Write } from '../templates/motion/machine';
 
 const element = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
-const { source, size, reduced: initialReduced, artboard, binary, hostFonts } = JSON.parse(element('scene').textContent!) as {
+const { source, size, reduced: initialReduced, artboard, binary, hostFonts, audioTimeline, durationMs } = JSON.parse(element('scene').textContent!) as {
   source: string;
   size: [number, number];
   reduced: boolean;
   artboard?: string;
   binary?: boolean;
   hostFonts?: Record<string, string>;
+  durationMs?: number;
+  audioTimeline?: { resource?: string; local?: string; url?: string; cues: MotionAudioSyncCue[] };
 };
 const asset = parseDrawableAsset(binary ? decodeBase64(source) : source, artboard);
 const { fonts } = resolveAssetFonts(asset, hostFonts);
@@ -22,7 +25,10 @@ function resourceURL(resource: AssetResource): string {
   if (url === undefined) {
     if (typeof resource === 'string') {
       const [header, encoded] = resource.split(',') as [string, string];
-      const bytes = Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));
+      // The timeline may embed a long recording; do not copy each byte through a string iterator.
+      const raw = atob(encoded);
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
       url = URL.createObjectURL(new Blob([bytes], { type: header.slice(5, -7) }));
     } else {
       url = URL.createObjectURL(new Blob([new Uint8Array(resource.bytes)], { type: resource.mime }));
@@ -51,9 +57,12 @@ const height = element<HTMLInputElement>('height');
 const reduced = element<HTMLInputElement>('reduced');
 const dark = element<HTMLInputElement>('dark');
 const inputPanel = element('inputs');
+const audio = element<HTMLAudioElement>('audio');
+const audioStatus = element('audio-status');
+const cursor = audioTimeline && createAudioCueCursor(audioTimeline.cues);
 const stateLabel = element('states');
 
-const initialEnd = Math.max(5000, ...Object.values(clips).map(({ ms }) => ms * 2));
+const initialEnd = durationMs ?? Math.max(5000, ...Object.values(clips).map(({ ms }) => ms * 2));
 seek.max = String(initialEnd);
 width.value = String(size[0]);
 height.value = String(size[1]);
@@ -125,19 +134,22 @@ function render() {
     if (control instanceof HTMLInputElement && control.type === 'checkbox') control.checked = value === true;
     else if (control.value !== String(value)) control.value = String(value);
   }
-  if (time > Number(seek.max)) seek.max = String(Math.ceil(time / 5000) * 5000);
+  if (!audioTimeline && durationMs === undefined && time > Number(seek.max)) seek.max = String(Math.ceil(time / 5000) * 5000);
   seek.value = String(Math.round(time));
   timeDisplay.value = `${(time / 1000).toFixed(2)} s`;
 }
 
-function sample(ms: number) {
-  if (ms < time) {
+function sample(ms: number, rebuild = false) {
+  if (rebuild) cursor?.reset();
+  const batch = cursor?.sample(ms);
+  if (rebuild || ms < time || batch?.rewind) {
     snapshot = start(machine);
     nextWrite = 0;
   }
   const from = nextWrite;
   while (nextWrite < writes.length && writes[nextWrite]!.at <= ms) nextWrite += 1;
-  snapshot = advance(machine, snapshot, ms, writes.slice(from, nextWrite), clock);
+  const timed: Write[] = batch?.cues.map(({ name, ms: at }) => ({ at, value: name, to: true })) ?? [];
+  snapshot = advance(machine, snapshot, ms, [...timed, ...writes.slice(from, nextWrite)], clock);
   time = ms;
   render();
 }
@@ -145,6 +157,12 @@ function sample(ms: number) {
 function write(name: string, to: Literal) {
   if (writeProblem(machine, name, to)) return;
   writes.length = nextWrite;
+  // In audio mode a manual input belongs to the current media position, not a second wall clock.
+  if (audioTimeline) {
+    writes.push({ at: time, value: name, to });
+    sample(time, true);
+    return;
+  }
   // Each manual action is its own instant, including actions taken while paused.
   const at = time + 0.001;
   writes.push({ at, value: name, to });
@@ -152,20 +170,70 @@ function write(name: string, to: Literal) {
 }
 
 function frame(timestamp: number) {
-  if (previousFrame !== undefined) sample(time + timestamp - previousFrame);
+  if (audioTimeline) {
+    if (audio.paused || audio.ended) { stopFrames(); return; }
+    syncAudio();
+  } else if (previousFrame !== undefined) {
+    const next = time + timestamp - previousFrame;
+    sample(Math.min(next, durationMs ?? Infinity));
+    if (durationMs !== undefined && next >= durationMs) { stopFrames(); return; }
+  }
   previousFrame = timestamp;
   frameId = requestAnimationFrame(frame);
 }
 
-function pause() {
+function stopFrames() {
   if (frameId !== undefined) cancelAnimationFrame(frameId);
   frameId = previousFrame = undefined;
   play.textContent = 'Play';
 }
 
+function syncAudio() {
+  if (!audio.seeking && Number.isFinite(audio.currentTime)) sample(audio.currentTime * 1000);
+}
+
+if (audioTimeline) {
+  audioStatus.hidden = false;
+  audioStatus.textContent = `Audio clock · ${audioTimeline.cues.length} cues`;
+  seek.disabled = true;
+  audio.addEventListener('loadedmetadata', () => {
+    if (Number.isFinite(audio.duration) && audio.duration > 0) {
+      seek.max = String(Math.ceil(audio.duration * 1000));
+      seek.disabled = false;
+      const ignored = audioTimeline.cues.filter(({ ms }) => ms > audio.duration * 1000).length;
+      if (ignored) audioStatus.textContent = `Audio clock · ${ignored} cue(s) after the end of the audio`;
+    }
+  });
+  audio.addEventListener('playing', () => {
+    if (frameId === undefined) frameId = requestAnimationFrame(frame);
+    play.textContent = 'Pause';
+    syncAudio();
+  });
+  for (const event of ['seeked', 'timeupdate', 'ended'] as const) audio.addEventListener(event, syncAudio);
+  audio.addEventListener('pause', () => { stopFrames(); syncAudio(); });
+  audio.addEventListener('ended', stopFrames);
+  audio.addEventListener('error', () => {
+    stopFrames();
+    audioStatus.textContent = 'Audio unavailable. Check the file, source permissions, or browser codec support.';
+  });
+  const resource = audioTimeline.resource !== undefined ? asset.audio?.[audioTimeline.resource] : audioTimeline.local;
+  audio.src = resource ? resourceURL(resource) : audioTimeline.url!;
+}
+
 play.addEventListener('click', () => {
-  if (frameId !== undefined) pause();
+  if (audioTimeline) {
+    if (!audio.paused && !audio.ended) { audio.pause(); return; }
+    if (audio.ended || audio.currentTime >= audio.duration) audio.currentTime = 0;
+    void audio.play().catch((error: unknown) => {
+      if (error instanceof DOMException && error.name === 'AbortError') return;
+      audioStatus.textContent = 'Audio could not play. Check the source, then try Play again.';
+      stopFrames();
+    });
+    return;
+  }
+  if (frameId !== undefined) stopFrames();
   else {
+    if (durationMs !== undefined && time >= durationMs) sample(0, true);
     play.textContent = 'Pause';
     frameId = requestAnimationFrame(frame);
   }
@@ -175,16 +243,29 @@ reset.addEventListener('click', () => {
   writes = [];
   nextWrite = time = 0;
   previousFrame = undefined;
-  seek.max = String(initialEnd);
-  sample(0);
+  if (audioTimeline) {
+    audio.pause();
+    audio.currentTime = 0;
+    stopFrames();
+    sample(0, true);
+  } else {
+    seek.max = String(initialEnd);
+    sample(0);
+  }
 });
 seek.addEventListener('input', () => {
-  pause();
-  sample(seek.valueAsNumber);
+  const ms = seek.valueAsNumber;
+  if (audioTimeline) {
+    audio.pause();
+    audio.currentTime = Math.min(audio.duration, ms / 1000);
+  } else {
+    stopFrames();
+    sample(ms);
+  }
 });
 width.addEventListener('change', render);
 height.addEventListener('change', render);
 reduced.addEventListener('change', render);
 dark.addEventListener('change', () => { stage.dataset.theme = dark.checked ? 'dark' : 'light'; });
-document.addEventListener('visibilitychange', () => { previousFrame = undefined; });
+document.addEventListener('visibilitychange', () => { previousFrame = undefined; if (audioTimeline) syncAudio(); });
 sample(0);

@@ -25,7 +25,7 @@ export const FIXED = [
   { id: 'skac/spec-point', layer: 'spec (pixels)', category: 'request', default: 'error', needs: 'spec.points', docs: 'blind', file: 'src/spec.js',
     note: 'the colour at a named point differs from the spec by more than 24 per channel' },
   { id: 'skac/text-clear', layer: 'asset', category: 'framing', default: 'warn (error with `--strict`)', needs: 'text nodes', docs: 'motion/surge', file: 'src/asset-clear.js',
-    note: 'a drawn piece rests within 4 pt of a text box (neither moved in 150 ms, or the last frame); a pass in flight warns. `asset check`' },
+    note: 'a drawn piece rests within 4 pt of a text box, or two measured text ink boxes intersect at rest; a moving pass warns. `asset check`' },
   { id: 'skac/text-in-plate', layer: 'asset', category: 'framing', default: 'warn (error with `--strict`)', needs: 'text nodes on plates or beside images', docs: 'motion/surge', file: 'src/asset-plate.js',
     note: "a plate's content is off centre (by the text's optical band) or within 4 pt of its edge, the plate resizes between values, or an icon beside a text is off its optical centre or its ink gap changes. `asset check`" },
   { id: 'skac/causal-chain', layer: 'asset', category: 'timing', default: 'error', needs: '`register: "earned"`', docs: 'motion/surge', file: 'src/asset-chain.js',
