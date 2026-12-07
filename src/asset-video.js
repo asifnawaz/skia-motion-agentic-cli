@@ -91,7 +91,35 @@ function feed(stream, bytes) {
   return new Promise((resolve, reject) => stream.write(bytes, (error) => error ? reject(error) : resolve()));
 }
 
+/** Cache only consecutive identical inputs for this export. Each frame still goes to the encoder.
+ * A single Node buffer owns the pixels while the pipe writes. CanvasKit's borrowed
+ * WASM view can move if another render grows memory; it never goes into the pipe.
+ */
+function frameReader(raster) {
+  let previous, bytes, rasterizedFrames = 0;
+  const matches = (a, b) => {
+    if (a === b) return true;
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length
+      && keys.every((key) => Object.hasOwn(b, key) && Object.is(a[key], b[key]));
+  };
+  return {
+    read(row) {
+      if (!previous || !matches(previous.channels, row.channels) || !matches(previous.values, row.values)) {
+        const pixels = raster.pixels(row.channels, row.values);
+        bytes ??= Buffer.allocUnsafe(pixels.byteLength);
+        bytes.set(pixels);
+        previous = row;
+        rasterizedFrames += 1;
+      }
+      return bytes;
+    },
+    count: () => rasterizedFrames,
+  };
+}
+
 async function encode({ raster, rows, fps, frames, durationMs, size, audio, output }) {
+  const reader = frameReader(raster);
   const inputAudio = audio ? ['-protocol_whitelist', 'file', '-f', audio.demuxer, '-threads', '1', '-i', audio.file] : [];
   const outputAudio = audio ? ['-map', '1:a:0', '-af', 'apad', '-c:a', 'aac', '-b:a', '128k', '-ar', '48000', '-ac', '2'] : ['-an'];
   const ffmpeg = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-xerror', '-nostdin', '-n',
@@ -118,8 +146,7 @@ async function encode({ raster, rows, fps, frames, durationMs, size, audio, outp
     try {
       for (const row of rows) {
         if (timedOut || spawnError || ffmpeg.exitCode !== null) failed();
-        const pixels = raster.pixels(row.channels, row.values);
-        await feed(ffmpeg.stdin, Buffer.from(pixels.buffer, pixels.byteOffset, pixels.byteLength));
+        await feed(ffmpeg.stdin, reader.read(row));
       }
       ffmpeg.stdin.end();
     } catch (error) {
@@ -141,6 +168,8 @@ async function encode({ raster, rows, fps, frames, durationMs, size, audio, outp
     || !soundValid || result.streams.length !== (audio ? 2 : 1)) {
     fail('encoded MP4 does not match the requested frames or audio', 'reduce the resolution or duration; no output was written');
   }
+  const rasterizedFrames = reader.count();
+  return { rasterizedFrames, reusedFrames: frames - rasterizedFrames };
 }
 
 /** Render one scene with a fixed clock and atomically publish only a verified MP4. */
@@ -151,9 +180,9 @@ export async function renderAssetVideo({ asset, rows, destination, size, audioNa
   try {
     const audio = audioFile !== undefined ? prepareAudio(fromLocalAudio(audioFile), basename(audioFile), stage, 'local')
       : audioName === undefined ? undefined : prepareAudio(asset.audio?.[audioName], audioName, stage, 'embedded');
-    raster = await openAssetRaster(asset, size, { background });
+    raster = await openAssetRaster(asset, size, { background, reuseReadback: true });
     const output = join(stage, 'scene.mp4');
-    await encode({ raster, rows, ...timing, size, audio, output });
+    const rendering = await encode({ raster, rows, ...timing, size, audio, output });
     const bytes = statSync(output).size;
     try {
       if (force) renameSync(output, destination);
@@ -162,7 +191,7 @@ export async function renderAssetVideo({ asset, rows, destination, size, audioNa
       if (error?.code === 'EEXIST') fail('asset video destination already exists', 'choose a new path or pass --force');
       throw error;
     }
-    return { bytes, audio: audio ? { name: audioFile === undefined ? audioName : basename(audioFile), source: audioFile === undefined ? 'embedded' : 'file', codec: 'aac', sourceMs: audio.durationMs } : null };
+    return { bytes, rendering, audio: audio ? { name: audioFile === undefined ? audioName : basename(audioFile), source: audioFile === undefined ? 'embedded' : 'file', codec: 'aac', sourceMs: audio.durationMs } : null };
   } finally {
     try { raster?.close(); } finally { rmSync(stage, { recursive: true, force: true }); }
   }

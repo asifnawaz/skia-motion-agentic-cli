@@ -23,6 +23,7 @@ const canvasPort = {
   },
   limits: [
     'Render the machine with --duration-ms, not an isolated --clip, to preserve simultaneous layers.',
+    'For reusable effects across scenes, see skac asset guide shared-kit.',
     'Use distinct layer channels; repeat a seamless tile rather than bake all frames. No emitter, per-copy clock, or arbitrary Canvas scripts.',
     'Layout checks do not return standalone text metrics or caption reading-time intervals.',
     'Use the HTML/SVG preview for fast timing and input review. Check CanvasKit storyboard frames for shaped text, glow and compositing fidelity.',
@@ -32,6 +33,23 @@ const canvasPort = {
 };
 
 const topics = {
+  'shared-kit': {
+    summary: 'Reuse pure-code 2D effects across independent scenes, like an animation kit.',
+    searchTerms: ['master file', 'child scenes', 'asset library', 'templates', 'rain', 'lightning', 'glow', 'shared geometry', 'storage', 'Canvas'],
+    docs: 'skac docs motion/shared-kit',
+    import: 'skia-motion-agentic-cli/src/authoring-kit.js',
+    commands: [
+      'skac asset sample kit-street',
+      'skac asset sample kit-observatory',
+      'skac asset pack kit-street.motion.json',
+      'skac asset storyboard kit-street.skmotion --trace=0,200,430',
+    ],
+    notes: [
+      'Each child imports the same build-time helpers. Packed assets contain ordinary nodes and clips, not executable code.',
+      'Use independently timed tiled layers for rain depth instead of one baked track per drop. A layer is not a particle simulation.',
+      'Sharing authoring code is not cross-file storage deduplication. Measure packed bytes separately.',
+    ],
+  },
   'canvas-to-skac': canvasPort,
   workflow: {
     steps: [

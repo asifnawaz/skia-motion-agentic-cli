@@ -40,7 +40,10 @@ source type and the output codec.
 ## Verify the output
 
 1. Inspect the receipt for `renderer: "canvaskit"`, frame count, duration, and
-   the requested audio (or `null` for silent).
+   the requested audio (or `null` for silent). The `rendering` receipt counts
+   rasterized frames and identical consecutive poses reused without redrawing.
+   A held pose still emits every frame at the requested FPS; changing motion
+   is drawn normally.
 2. Inspect the actual MP4 streams: `ffprobe -v error -show_streams scene.mp4`.
    It should report H.264 at the requested size and frame rate, plus AAC only if
    selected. Skac itself verifies these metadata before publishing the output.

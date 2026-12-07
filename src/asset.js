@@ -23,6 +23,8 @@ import { CliError, fail } from './util.js';
 
 const SAMPLES = {
   'canvas-loop': 'A repeating background on two keys alongside an independent foreground timeline',
+  'kit-street': 'Shared 2D kit example: two rain layers and a lamp glow',
+  'kit-observatory': 'Shared 2D kit example: rain and a moving beacon glow',
   'game-hud': 'Health and ammo bindings, low-health feedback, and a reload cue',
   'reward-counter': 'A real-text XP label with a landing pulse and reduced-motion rest pose',
   sprout: 'Mascot reactions with a host-controlled highlight',
@@ -31,7 +33,7 @@ const SAMPLES = {
 
 const USAGE = [
   'skac asset guide [topic | --search=words] (omit topic to list guides)',
-  'skac asset sample [canvas-loop|game-hud|reward-counter|sprout|versus-hud] [output.json]',
+  'skac asset sample [name] [output.json] (omit name to list the shipped examples)',
   'skac asset image <file.png|file.webp> [--size=<maxWidth>x<maxHeight>]',
   'skac asset resource <font.ttf|font.otf|cue.wav|cue.mp3|cue.m4a|cue.aac>',
   'skac asset check <file> [--strict] [--text-layout] [--font=slot=font.ttf] [--size=360x640] [--trace=0:2400:16] [--commands=cue@0] (also runs landings, skac/text-clear, skac/text-in-plate and skac/causal-chain)',
@@ -68,6 +70,15 @@ function sample(name, output, cwd, force) {
   if (!Object.hasOwn(SAMPLES, name)) fail(`unknown asset sample "${name}"`, 'run skac asset sample to list the examples');
   const path = resolve(cwd, output ?? `${name}.motion.json`);
   if (!force && existsSync(path)) fail(`destination exists: ${path}`, 'pick another destination or pass --force');
+  if (name === 'kit-street' || name === 'kit-observatory') {
+    const build = name === 'kit-street'
+      ? import('../templates/authoring-kit/street.mjs').then(({ createStreet }) => createStreet())
+      : import('../templates/authoring-kit/observatory.mjs').then(({ createObservatory }) => createObservatory());
+    return build.then((scene) => {
+      writeOutput(path, JSON.stringify(scene, null, 2) + '\n', force);
+      return { ok: true, file: path, next: [`skac asset check "${path}"`, `skac asset pack "${path}"`], guide: 'skac asset guide shared-kit' };
+    });
+  }
   mkdirSync(dirname(path), { recursive: true });
   copyFileSync(join(PACKAGE_ROOT, 'templates', 'assets', `${name}.json`), path, force ? 0 : constants.COPYFILE_EXCL);
   return { ok: true, file: path, next: [`skac asset check "${path}"`, `skac asset pack "${path}"`] };
@@ -927,9 +938,9 @@ function assetAction(action, input, path, flags, cwd, { file, source, binary, bo
     const drawn = { ...visual, fonts };
     return (visual.imageInk ? Promise.resolve(drawn) : addRowImageInk(drawn))
       .then((board) => renderAssetVideo({ asset: board, rows, destination, size, audioName, audioFile, timing, background, force: flags.force }))
-      .then(({ bytes, audio }) => ({
+      .then(({ bytes, audio, rendering }) => ({
         ok: true, file: destination, source: path, name: asset.name, format: 'mp4', renderer: 'canvaskit',
-        codec: 'h264', ...size, fps: timing.fps, frames: timing.frames, durationMs: timing.durationMs, bytes, audio,
+        codec: 'h264', ...size, fps: timing.fps, frames: timing.frames, durationMs: timing.durationMs, bytes, audio, rendering,
         ...bundleInfo, ...(warnings.length && { warnings }),
       }));
   }

@@ -312,7 +312,7 @@ export async function renderAssetStoryboard(asset, rows, tiles, sheet, backgroun
 }
 
 /** Shared raster surface: render whole frames or read just the patch a pixel check needs. */
-export async function openAssetRaster(asset, size, { background } = {}) {
+export async function openAssetRaster(asset, size, { background, reuseReadback = false } = {}) {
   const { ck, decodeAssetImages, prepareAssetDrawing, drawAsset } = await drawModule();
   const { fontSlots: _resolved, ...resolved } = asset;
   const images = decodeAssetImages(resolved);
@@ -321,20 +321,24 @@ export async function openAssetRaster(asset, size, { background } = {}) {
   if (!surface) throw new Error('CanvasKit could not make a rig raster surface');
   const canvas = surface.getCanvas();
   const clear = background ? ck.parseColorString(background) : ck.TRANSPARENT;
+  let readback;
   return {
     pixels(channels, values, { x = 0, y = 0, width = size.width, height = size.height } = {}) {
       canvas.clear(clear);
       const strings = Object.fromEntries(Object.entries(values).filter(([, v]) => typeof v === 'string' || typeof v === 'number'));
       drawAsset(canvas, drawing, channels, size.width, size.height, images, strings);
       surface.flush();
+      const pooled = reuseReadback && x === 0 && y === 0 && width === size.width && height === size.height;
+      if (pooled) readback ??= ck.Malloc(Uint8Array, width * height * 4);
       const result = canvas.readPixels(x, y, {
         width, height, colorType: ck.ColorType.RGBA_8888,
         alphaType: ck.AlphaType.Premul, colorSpace: ck.ColorSpace.SRGB,
-      });
+      }, pooled ? readback : undefined, pooled ? width * 4 : undefined);
       if (!result) throw new Error('CanvasKit could not read rig pixels');
       return result;
     },
     close() {
+      if (readback) ck.Free(readback);
       surface.delete();
       for (const image of Object.values(images)) image.delete?.();
     },

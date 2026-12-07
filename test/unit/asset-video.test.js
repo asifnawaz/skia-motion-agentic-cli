@@ -66,6 +66,7 @@ test('packed video renders actual cue frames and preserves audio with both sourc
   const { run, cwd, file, cueFile, wav } = fixture();
   const result = await run('video', file, '--duration-ms=400', '--fps=20', '--background=#000000', `--audio-timeline=${cueFile}`);
   assert.equal(result.frames, 8);
+  assert.deepEqual(result.rendering, { rasterizedFrames: 2, reusedFrames: 6 });
   assert.equal(result.width, 32);
   assert.equal(result.height, 32);
   assert.deepEqual(result.audio, { name: 'tone', source: 'embedded', codec: 'aac', sourceMs: 200 });
@@ -83,6 +84,7 @@ test('packed video renders actual cue frames and preserves audio with both sourc
   assert.ok(peak > 4000, 'the muxed AAC contains the original tone, not just silent padding');
   const local = await run('video', file, '--clip=show', '--fps=20', '--audio-file=voice.wav', '--out=local.mp4');
   assert.equal(local.frames, 8);
+  assert.deepEqual(local.rendering, { rasterizedFrames: 1, reusedFrames: 7 });
   assert.deepEqual(readFileSync(join(cwd, 'voice.wav')), wav);
   assert.equal(local.audio.source, 'file');
   const silent = await run('video', file, '--clip=show', '--fps=10', '--out=silent.mp4');
@@ -107,6 +109,23 @@ test('the Canvas port is discoverable from the guide, sample list and bundled sk
   assert.match(skill, /skac asset sample canvas-loop/);
 });
 
+test('shared kit discovery generates two valid child scenes from the CLI', async () => {
+  const cwd = tmp('asset-shared-kit-discovery-');
+  const run = (...args) => execute(['asset', ...args], cwd);
+  assert.ok(run('guide', '--search=master child').hits.some(({ topic }) => topic === 'shared-kit'));
+  const list = run('sample').samples;
+  for (const name of ['kit-street', 'kit-observatory']) {
+    assert.ok(list[name]);
+    const child = await run('sample', name);
+    assert.equal(child.guide, 'skac asset guide shared-kit');
+    const checked = await run('check', child.file);
+    assert.equal(checked.ok, true);
+    assert.ok(checked.layers.length > 1);
+    assert.ok((await run('pack', child.file)).bytes < 16 * 1024);
+    assert.throws(() => run('sample', name), /destination exists/);
+  }
+});
+
 test('the documented Canvas port loops the background while the foreground continues', { skip: !haveVideo }, async () => {
   const cwd = tmp('asset-video-layer-loop-');
   const run = (...args) => execute(['asset', ...args], cwd);
@@ -127,6 +146,7 @@ test('the documented Canvas port loops the background while the foreground conti
   const pixels = ffmpeg(['-i', result.file, '-map', '0:v:0', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-']);
   const pixel = (frame, x, y, channel) => pixels[((frame * 32 + y) * 32 + x) * 3 + channel];
   assert.equal(result.frames, 24);
+  assert.deepEqual(result.rendering, { rasterizedFrames: 24, reusedFrames: 0 });
   for (const f of [0, 8, 16]) assert.ok(pixel(f, 4, 5, 1) > 220, `loop boundary ${f}`);
   for (const f of [2, 10, 18]) {
     assert.ok(pixel(f, 4, 1, 1) > 220, `loop phase repeats at ${f}`);
@@ -134,6 +154,29 @@ test('the documented Canvas port loops the background while the foreground conti
   }
   const reds = [0, 8, 16, 23].map((frame) => pixel(frame, 20, 16, 0));
   assert.ok(reds[0] < 20 && reds[1] > 75 && reds[1] < 175 && reds[2] > 225 && reds[3] > 225, reds.join(','));
+});
+
+test('held frame reuse invalidates when bound copy changes without channel motion', { skip: !haveVideo }, async () => {
+  const cwd = tmp('asset-video-bound-copy-');
+  const run = (...args) => execute(['asset', ...args], cwd);
+  write(join(cwd, 'copy.motion.json'), JSON.stringify({
+    schema: 'skac.asset/1', name: 'BoundCopy',
+    artboard: { width: 64, height: 32, nodes: [
+      { kind: 'text', text: { value: 'label' }, x: 2, y: 2, width: 60, fontSize: 22, fill: '#FFFFFF' },
+    ] },
+    channels: {},
+    clips: { hold: { ms: 400, tracks: {} } },
+    machine: { schema: 'skac.machine/1', values: { label: { type: 'string', default: 'I' } },
+      layers: [{ name: 'main', entry: 'hold', states: { hold: { clip: 'hold' } } }] },
+  }));
+  const { file } = run('pack', 'copy.motion.json');
+  const video = await run('video', file, '--duration-ms=400', '--fps=20', '--commands=label="WW"@0.2');
+  assert.deepEqual(video.rendering, { rasterizedFrames: 2, reusedFrames: 6 });
+  const rgb = ffmpeg(['-i', video.file, '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-']);
+  const frame = (n) => rgb.subarray(n * 64 * 32 * 3, (n + 1) * 64 * 32 * 3);
+  const bright = (bytes) => bytes.filter((value) => value > 160).length;
+  assert.ok(bright(frame(0)) > 0, 'first label is visible');
+  assert.ok(bright(frame(4)) > bright(frame(0)) * 2, 'wide replacement label is visible after the input');
 });
 
 test('failed audio validation preserves existing output and removes temporary files', { skip: !haveVideo }, async () => {
