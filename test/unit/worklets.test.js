@@ -477,6 +477,7 @@ test('drawing a clip in the host canvas supports absolute time and direct shared
     './asset-layout': {},
     './useMachine': {},
     './useMotionAsset': {},
+    './audio-timeline': {},
   }, 'production');
   assert.equal(typeof drawMotionClip.__workletHash, 'number');
   const canvas = {};
@@ -502,6 +503,53 @@ test('drawing a clip in the host canvas supports absolute time and direct shared
     return [channels.time, channels.glow, values.title];
   }), [[60, 0.25, 'Ready'], [120, 0.5, 'Ready'], [0, 0.5, 'Back'], [50, 0.5, 'Ready']]);
   assert.throws(() => drawMotionClip(canvas, asset, 'missing', 0, options), /Unknown motion clip/);
+});
+
+test('the production worklet timeline records once per visible pose and seeks all of its layers', () => {
+  const core = load('templates/motion/machine.ts', { './motion': load('templates/motion/motion.ts') }, 'production');
+  const timeline = load('runtime/audio-timeline.ts', { '../templates/motion/machine': core }, 'production');
+  const pictures = [];
+  const { MotionTimelinePicture } = load('runtime/mobile.tsx', {
+    react: { forwardRef: (fn) => fn, useMemo: (fn) => fn() },
+    'react/jsx-runtime': { jsx: (_element, props) => props },
+    'react-native': {},
+    'react-native-skia': {
+      Skia: { XYWHRect: () => ({}) },
+      createPicture(fn) { fn({}); const picture = {}; pictures.push(picture); return picture; },
+    },
+    'react-native-reanimated': { useDerivedValue(fn) {
+      assert.equal(typeof fn.__workletHash, 'number');
+      return { get value() { return fn(); } };
+    } },
+    './asset': {}, './asset-load': {}, './asset-layout': {}, './useMachine': {}, './useMotionAsset': {},
+    './asset-draw': { drawAsset(_canvas, _drawing, channels, _w, _h, _images, values) { poses.push([channels.x, channels.alpha, values.title]); } },
+    './audio-timeline': timeline,
+  }, 'production');
+  const poses = [];
+  const machine = { schema: 'skac.machine/1', values: { show: { type: 'trigger' }, title: { type: 'string', default: 'Ready' } }, layers: [
+    { name: 'bg', entry: 'loop', states: { loop: { clip: 'loop', loop: 'loop' } } },
+    { name: 'fg', entry: 'hidden', states: { hidden: { clip: 'hide' }, revealed: { clip: 'reveal' } },
+      transitions: [{ from: 'hidden', to: 'revealed', when: [['show']] }] },
+  ] };
+  const clips = { loop: { ms: 200, play: (t) => ({ channels: { x: t } }) },
+    hide: { ms: 0, play: () => ({ channels: { alpha: 0 } }) },
+    reveal: { ms: 600, play: (t) => ({ channels: { alpha: t } }) } };
+  const asset = { key: 1, machine, clips, drawing: { channels: {}, textBindings: ['title'] }, images: {} };
+  const clock = { value: 110 };
+  const { picture } = MotionTimelinePicture({
+    asset, durationMs: 600, timeMs: clock, cues: [{ name: 'show', ms: 230 }], frameRate: 25, width: 120, height: 80,
+  });
+  const first = picture.value;
+  clock.value = 119;
+  assert.equal(picture.value, first);
+  clock.value = 261;
+  assert.notEqual(picture.value, first);
+  const second = picture.value;
+  assert.equal(picture.value, second);
+  clock.value = 80;
+  assert.notEqual(picture.value, second);
+  assert.deepEqual(poses, [[80, 0, 'Ready'], [40, 10, 'Ready'], [80, 0, 'Ready']]);
+  assert.equal(pictures.length, 3);
 });
 
 test('a rolling number draws an odometer through the production worklet transform', async () => {

@@ -107,6 +107,7 @@ const topics = {
       htmlPreview: 'SVG-based control and audio timing preview; not a pixel reference',
       device: 'verification is separate; run the packed file on the consuming runtime and check audio sync and frame pacing',
     },
+    appPlayback: { component: 'MotionTimelinePicture', clock: 'host media position in milliseconds', docs: 'skac docs motion/audio-timeline' },
     notSupported: ['3D scene nodes', 'arbitrary rich text styling', 'branching tree layout', 'particle spawn and lifetime simulation'],
     steps: [
       'Check the installed CLI and runtime versions before choosing fields. New fields are not evidence the released runtime supports them.',

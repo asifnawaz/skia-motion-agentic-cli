@@ -19,3 +19,40 @@ Use exactly one source: `resource` for a name in the selected board's audio map,
 A remote URL is stored in the generated HTML: don't share previews that contain private or signed URLs. The preview only allows media requests to the declared HTTPS origin, so use a final URL that doesn't redirect to a different host.
 
 The sidecar is not shipped inside `.skmotion`. In a native app the host loads and plays the audio, owns pause and seek, and supplies elapsed milliseconds. Use the playback approach in the runtime README. This feature does not infer timing from a recording or align Arabic words automatically.
+
+## Play the packed timeline in an app
+
+Use `MotionTimelinePicture` inside the host's Skia `Canvas` when voice or another media
+track owns time and the packed machine has independent layers (for example weather, foreground
+and a timed word reveal). Use `MotionPlayer` for live interactive state machines, or
+`MotionPicture` when sampling just one named clip. A named clip on its own does not draw the
+rest of the machine's layers.
+
+```tsx
+<MotionTimelinePicture
+  asset={loadedAsset}
+  timeMs={mediaTimeMs}
+  durationMs={44_600}
+  cues={[{ name: 'showWord', ms: 320 }]}
+  width={width}
+  height={height}
+/>
+```
+
+The host creates the audio player and supplies its actual position using a Reanimated
+`SharedValue<number>` in milliseconds. A paused clock holds the pose; a backwards seek
+rebuilds the timeline; a late update applies due cues at their authored timestamps. This
+component draws only, so seeking does not replay marker side effects or embedded audio.
+Do not add a separate wall clock that continues during buffering or pause. If the audio API
+only emits coarse status events, measure the resulting frame cadence before claiming smooth
+playback. A host with access to a continuously sampled media clock can use that clock instead.
+
+Set `active={false}` when an offscreen scene remains mounted but should not redraw.
+Optional `frameRate={30}` buckets the *visual* samples while leaving audio and all cue times
+unchanged. This can reduce updates, not make a costly blur free. Omit the cap for exact
+seek positions and verify device frame pacing, first paint, and sync. Unchanged poses reuse
+the last picture, including bound text. A host can also use `prepareAudioMotionTimeline`
+and `sampleAudioMotionTimeline` from `skia-motion-runtime/audio-timeline` for custom drawing.
+
+Ship the motion file and audio separately if their combined bytes exceed the pack cap. The
+same media clock and cue sheet work whether the host audio is bundled, cached or streamed.

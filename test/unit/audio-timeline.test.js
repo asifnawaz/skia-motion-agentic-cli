@@ -5,7 +5,7 @@ import test from 'node:test';
 import { execute } from '../../src/cli.js';
 import { loadModules, tmp, write } from './helpers.js';
 
-const { runtime: { createAudioCueCursor } } = loadModules({ runtime: './runtime/audio-timeline.ts' });
+const { runtime: { createAudioCueCursor, prepareAudioMotionTimeline, sampleAudioMotionTimeline } } = loadModules({ runtime: './runtime/audio-timeline.ts' });
 const cues = [{ name: 'first', ms: 0 }, { name: 'second', ms: 200 }, { name: 'parallel', ms: 200 }];
 test('media cue cursor crosses exact boundaries once, catches missed frames and replays after seek', () => {
   const cursor = createAudioCueCursor(cues);
@@ -21,6 +21,37 @@ test('media cue cursor crosses exact boundaries once, catches missed frames and 
   assert.throws(() => cursor.sample(NaN), /finite media time/);
   assert.throws(() => createAudioCueCursor([{ name: 'late', ms: 5 }, ...cues]), /non-decreasing/);
   assert.throws(() => createAudioCueCursor([cues[0], cues[0]]), /duplicate trigger/);
+});
+
+test('external media time replays whole machines with loop layers, seeks and exact cue times', () => {
+  const machine = { schema: 'skac.machine/1', values: { show: { type: 'trigger' }, locked: { type: 'boolean', default: false } }, layers: [
+    { name: 'weather', entry: 'rain', states: { rain: { clip: 'rain', loop: 'loop' } } },
+    { name: 'foreground', entry: 'hidden', states: { hidden: { clip: 'hidden' }, revealed: { clip: 'revealed' } },
+      transitions: [{ from: 'hidden', to: 'revealed', when: [['show']] }] },
+  ] };
+  const clips = { rain: { ms: 400, play: (t) => ({ channels: { y: t / 400 } }) },
+    hidden: { ms: 0, play: () => ({ channels: { alpha: 0 } }) },
+    revealed: { ms: 400, play: (t) => ({ channels: { alpha: t / 400 } }) } };
+  const timeline = prepareAudioMotionTimeline(machine, clips, 1200, [{ name: 'show', ms: 250 }]);
+  let state;
+  const check = (t, expected) => {
+    const next = sampleAudioMotionTimeline(timeline, clips, t, state, false, { scale: 1 });
+    state = next.state;
+    assert.deepEqual(next.channels, { scale: 1, ...expected });
+    assert.deepEqual(next, sampleAudioMotionTimeline(timeline, clips, t, undefined, false, { scale: 1 }));
+  };
+  check(0, { y: 0, alpha: 0 });
+  check(200, { y: 0.5, alpha: 0 });
+  check(350, { y: 0.875, alpha: 0.25 });
+  const paused = state.snapshot;
+  check(350, { y: 0.875, alpha: 0.25 });
+  assert.equal(state.snapshot, paused);
+  check(600, { y: 0.5, alpha: 0.875 });
+  check(100, { y: 0.25, alpha: 0 }); // backward seek across the reveal
+  check(350, { y: 0.875, alpha: 0.25 }); // same pose when replayed
+  check(1800, { y: 0, alpha: 1 }); // clamps to the video's final frame
+  assert.throws(() => prepareAudioMotionTimeline(machine, clips, 1200, [{ name: 'locked', ms: 0 }]), /input trigger/);
+  assert.throws(() => prepareAudioMotionTimeline(machine, clips, 1200, [{ name: 'show', ms: 1201 }]), /exceeds/);
 });
 
 function wav() {

@@ -167,3 +167,7 @@ pose. For seekable playback without state history, prefer `MotionPicture`
 driven by the media position. On a source change call `cues.reset()` or construct
 a new cursor. The `./expo-audio` entry is the opposite direction: motion markers
 request playback of their embedded audio by the host.
+
+### Media-clock scenes
+
+For a packed multi-layer animation driven by separately loaded audio, use `MotionTimelinePicture` inside a Skia `Canvas`. Provide the host's media position as `timeMs`, the scene duration, and the cue sheet. It keeps looping layers while following one absolute clock, including backward seeks. It does not create or play an audio player. Use `MotionPlayer` for live touch/state input, and `MotionPicture` for one named clip.
