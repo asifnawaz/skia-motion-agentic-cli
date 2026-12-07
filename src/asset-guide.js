@@ -27,6 +27,7 @@ const canvasPort = {
     'Use distinct layer channels; repeat a seamless tile rather than bake all frames. No emitter, per-copy clock, or arbitrary Canvas scripts.',
     'Layout checks do not return standalone text metrics or caption reading-time intervals.',
     'Use the HTML/SVG preview for fast timing and input review. Check CanvasKit storyboard frames for shaped text, glow and compositing fidelity.',
+    'Run skac compare reference.mp4 candidate.mp4 --review --out=review.png to find missed motion and the most different shots.',
     'Compare decoded video frames at matching times. Verify audio separately; exact video parity excludes sound.',
     'Check the installed runtime. Legacy container flags do not enable new drawing fields on an old runtime.',
   ],

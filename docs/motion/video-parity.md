@@ -20,6 +20,22 @@ decoded pixels. Input is local MP4 or MOV. `audioCompared: false` is explicit. A
 has `exactVideo: false`. Use the usual Skac comparison or open same-time frames
 to judge visual quality when exact parity is not the criterion.
 
+## Find the parts worth opening
+
+```sh
+skac compare original.mp4 candidate.mp4 --review --out=review.png
+```
+
+On local MP4/MOV files with the same aspect ratio and starting beat, this
+samples luma five times per second (up to 120 seconds). It lists three-second
+windows, their image difference, and peak motion over 400 ms. A window with a
+reference motion peak of 6 or more and a candidate peak below 6 is flagged as
+a missing event; the reverse is marked as unexpected.
+Open the paired PNG in the returned order (reference left, candidate right).
+Inspect missed beats first, then the highest-difference windows; use the
+original-size exports to judge captions and composition. The threshold is a
+review heuristic, not a pass. Exact parity remains a separate command.
+
 ## Reuse layers, not the whole movie
 
 - Keep vector drawings, named timing channels, masks, counters and audio cues in

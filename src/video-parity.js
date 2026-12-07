@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { fail, run } from './util.js';
 
 const MAX_FRAMES = 3600;
-const describe = (name, cwd) => {
+export const describeVideo = (name, cwd) => {
   const path = resolve(cwd, name);
   if (!statSync(path, { throwIfNoEntry: false })?.isFile()) fail(`video file not found: ${name}`, 'pass two local video files');
   const inspected = run('ffprobe', ['-v', 'error', '-protocol_whitelist', 'file', '-f', 'mov',
@@ -41,7 +41,7 @@ export function compareVideoParity(paths, { frames, size } = {}, cwd = process.c
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_FRAMES) fail(`frames must be 1–${MAX_FRAMES}`, 'pass --frames=180 to compare an opening beat');
   const resize = size === undefined ? undefined : /^([1-9]\d{0,3})x([1-9]\d{0,3})$/.exec(size)?.slice(1).map(Number);
   if (size !== undefined && (!resize || resize.some((side) => side > 3840))) fail('invalid parity --size', 'use a size such as 540x960');
-  const [reference, candidate] = paths.map((path) => describe(path, cwd));
+  const [reference, candidate] = paths.map((path) => describeVideo(path, cwd));
   const sameResolution = reference.width === candidate.width && reference.height === candidate.height;
   if (!sameResolution && !resize) fail('videos have different dimensions', 'use --size for a normalized comparison; it cannot prove native-resolution parity', { reference, candidate });
   const a = hashes(reference.path, limit, resize);

@@ -7,6 +7,7 @@ import { loadConfig } from './config.js';
 import { boxProbe, check, lint, pixelProbe, stats, story, trace } from './blind.js';
 import { compareVideos } from './compare.js';
 import { compareVideoParity } from './video-parity.js';
+import { compareVideoReview } from './video-review.js';
 import { assertSettled, gatedCheck } from './draft.js';
 import { exportScene } from './export.js';
 import { loadClips, machineCommand } from './machine.js';
@@ -23,7 +24,7 @@ import { update } from './update.js';
 import { CliError, errorDoc, fail, toJson } from './util.js';
 
 const SPEC = {
-  bool: ['parity', 'verify', 'screenshot', 'render', 'sheet', 'force', 'help', 'stats', 'story', 'check', 'fix', 'version', 'draw', 'machine', 'reduced', 'text-layout', 'strict', 'require-rig', 'require-text-layout'],
+  bool: ['parity', 'review', 'verify', 'screenshot', 'render', 'sheet', 'force', 'help', 'stats', 'story', 'check', 'fix', 'version', 'draw', 'machine', 'reduced', 'text-layout', 'strict', 'require-rig', 'require-text-layout'],
   str: ['probe', 'probe-box', 'at','advance', 'commands', 'out', 'scale', 'size', 'fps', 'frames', 'event', 'expect', 'baseline',
     'search', 'as', 'trace', 'artboard', 'format', 'fonts', 'export', 'entry', 'root', 'out-dir', 'gl', 'background', 'columns', 'clip', 'max-step', 'max-hold', 'epsilon', 'rig-contract', 'audio-timeline', 'duration-ms', 'audio', 'audio-file'],
   list: ['docs-dir', 'font', 'channel'],
@@ -51,7 +52,7 @@ export const execute = (argv, cwd = process.cwd()) => {
     return {
       ok: true, name: 'skac', version: version(),
       commands: ['--version', 'doctor', 'docs [topic [section]] [--search text]', 'create [dir]', 'add <Name> [--draw]', 'samples [name] [dir]', 'schema [Name]',
-        'inspect [Name]', 'compare <mp4...> [--parity]', 'lint [files...] [--fix]', 'update [--force] [--check]',
+        'inspect [Name]', 'compare <mp4...> [--parity | --review]', 'lint [files...] [--fix]', 'update [--force] [--check]',
         'asset guide | sample | image | resource | check | trace | frame | preview | video | types | pack | unpack',
         '<Name> --stats | --story | --check  (blind mode: no image; the first --check of a scene answers draft: improve the two weakest beats it names)',
         '<Name> --probe=x,y[;x,y] --at=t  (colour at points in pt, AARRGGBB, as rive)',
@@ -76,6 +77,8 @@ export const execute = (argv, cwd = process.cwd()) => {
     case 'lint': return lint(cfg, rest, { fix: flags.fix }, DEPS);
     case 'update': return update(cfg, { force: flags.force, check: flags.check });
     case 'compare':
+      if (flags.parity && flags.review) fail('choose parity or review', 'use --parity for exact decoded frames or --review for visual and motion evidence');
+      if (flags.review) return compareVideoReview(rest, flags, cwd);
       if (flags.parity) return compareVideoParity(rest, flags, cwd);
       return compareVideos(rest, {
         event: flags.event === undefined ? undefined : number(flags.event, 'event'),
