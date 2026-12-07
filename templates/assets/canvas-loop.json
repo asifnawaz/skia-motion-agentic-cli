@@ -1,0 +1,25 @@
+{
+  "schema": "skac.asset/1",
+  "name": "LayeredLoop",
+  "artboard": {
+    "width": 32,
+    "height": 32,
+    "nodes": [
+      { "kind": "group", "y": "scroll", "children": [
+        { "kind": "roundRect", "x": 0, "y": 4, "width": 8, "height": 4, "radius": 0, "fill": "#00FF00" },
+        { "kind": "roundRect", "x": 0, "y": 20, "width": 8, "height": 4, "radius": 0, "fill": "#00FF00" },
+        { "kind": "roundRect", "x": 0, "y": 36, "width": 8, "height": 4, "radius": 0, "fill": "#00FF00" }
+      ] },
+      { "kind": "roundRect", "x": 16, "y": 12, "width": 12, "height": 8, "radius": 0, "fill": "#FF0000", "opacity": "reveal" }
+    ]
+  },
+  "channels": { "scroll": 0, "reveal": 0 },
+  "clips": {
+    "background": { "ms": 400, "tracks": { "scroll": [[0, 0], [400, -16]] } },
+    "foreground": { "ms": 800, "tracks": { "reveal": [[0, 0], [800, 1]] } }
+  },
+  "machine": { "schema": "skac.machine/1", "layers": [
+    { "name": "weather", "entry": "running", "states": { "running": { "clip": "background", "loop": "loop" } } },
+    { "name": "content", "entry": "showing", "states": { "showing": { "clip": "foreground", "loop": "once" } } }
+  ] }
+}

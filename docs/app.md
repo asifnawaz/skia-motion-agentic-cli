@@ -109,6 +109,20 @@ fire `land`. Generate typed bindings with `skac asset types reward-counter.skmot
   raw bytes by roughly one third in JSON packs. The default Allo Regular is 96,216 raw bytes.
   Embed a family with the glyphs you need for each script.
 
+A text node or group accepts `"opacity": 0.5` or an opacity channel such as
+`"opacity": "labelAlpha"`. Keyframe the declared channel from `0` to `1` for a fade-in
+and from `1` to `0` for a fade-out. A group composites its whole layer once, including
+its row plate; overlapping children do not each add opacity. Hiding a child does not
+reflow a row or remove a host accessibility element. Use a runtime that supports
+text and group opacity; Skac 4.0.0 rejects these fields on those two node kinds.
+
+Verify at the start, midpoint and end of the fade using
+`skac asset frame scene.skmotion --trace=95 --out=mid.png` (for a 190 ms fade
+starting at zero). Repeat with the real trigger or string values using `--commands`.
+SVG frames and HTML preview can show opacity but are not the authority for wrapping
+or paragraph word marks. Their `svg-text-approximate` receipt directs agents to the
+CanvasKit PNG or storyboard.
+
 When `skac asset` lists `--text-layout`, use it to shape sample values with the packed fonts
 and find paragraphs that exceed `maxLines`. Include the longest labels and representative
 localized values in the command trace.

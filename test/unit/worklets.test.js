@@ -137,6 +137,7 @@ test('production Worklets transform preserves asset tracks, marker crossings and
   const base64 = load('runtime/base64.ts', {}, 'production');
   const binary = load('runtime/asset-binary.ts', { './base64': base64 }, 'production');
   const runtime = load('runtime/asset.ts', {
+    './asset-repeat': load('runtime/asset-repeat.ts', {}, 'production'),
     './machine-schema.js': validator,
     '../templates/motion/motion': motion,
     './asset-image': load('runtime/asset-image.ts', { './base64': base64, './asset-binary': binary }, 'production'),
@@ -286,9 +287,11 @@ test('production Worklets transform preserves asset tracks, marker crossings and
     },
   };
   const { decodeAssetImages, drawAsset, prepareAssetDrawing, rebindAssetMeshShaders } = load('runtime/asset-draw.ts', {
+    './asset-repeat': load('runtime/asset-repeat.ts', {}, 'production'),
     './asset': runtime,
     './asset-layout': load('runtime/asset-layout.ts', {}, 'production'),
     './asset-mesh': load('runtime/asset-mesh.ts', {}, 'production'),
+    './asset-words': load('runtime/asset-words.ts', {}, 'production'),
     './asset-roll': load('runtime/asset-roll.ts', { './asset-unicode': load('runtime/asset-unicode.ts', {}, 'production') }, 'production'),
     './asset-ink': load('runtime/asset-ink.ts', { './asset-unicode': load('runtime/asset-unicode.ts', {}, 'production') }, 'production'),
     'react-native-skia': {
@@ -397,6 +400,7 @@ test('a font slot the host does not pass draws in the default face with one dev 
   const base64 = load('runtime/base64.ts', {}, 'production');
   const binary = load('runtime/asset-binary.ts', { './base64': base64 }, 'production');
   const runtime = load('runtime/asset.ts', {
+    './asset-repeat': load('runtime/asset-repeat.ts', {}, 'production'),
     './machine-schema.js': validator, '../templates/motion/motion': motion,
     './asset-image': load('runtime/asset-image.ts', { './base64': base64, './asset-binary': binary }, 'production'),
     './base64': base64, './asset-binary': binary,
@@ -426,9 +430,11 @@ test('a font slot the host does not pass draws in the default face with one dev 
     Color: (hex) => hex,
   };
   const draw = (envName) => load('runtime/asset-draw.ts', {
+    './asset-repeat': load('runtime/asset-repeat.ts', {}, 'production'),
     './asset': runtime,
     './asset-layout': load('runtime/asset-layout.ts', {}, 'production'),
     './asset-mesh': load('runtime/asset-mesh.ts', {}, 'production'),
+    './asset-words': load('runtime/asset-words.ts', {}, 'production'),
     './asset-roll': load('runtime/asset-roll.ts', { './asset-unicode': load('runtime/asset-unicode.ts', {}, 'production') }, 'production'),
     './asset-ink': load('runtime/asset-ink.ts', { './asset-unicode': load('runtime/asset-unicode.ts', {}, 'production') }, 'production'),
     'react-native-skia': { Skia: skia, ClipOp: { Intersect: 1 }, TextDirection: { RTL: 0, LTR: 1 }, TextAlign: { Start: 4, End: 5, Center: 2 }, TileMode: { Decal: 3 } },
@@ -504,6 +510,7 @@ test('a rolling number draws an odometer through the production worklet transfor
   const base64 = load('runtime/base64.ts', {}, 'production');
   const binary = load('runtime/asset-binary.ts', { './base64': base64 }, 'production');
   const runtime = load('runtime/asset.ts', {
+    './asset-repeat': load('runtime/asset-repeat.ts', {}, 'production'),
     './machine-schema.js': validator, '../templates/motion/motion': motion,
     './asset-image': load('runtime/asset-image.ts', { './base64': base64, './asset-binary': binary }, 'production'),
     './base64': base64, './asset-binary': binary,
@@ -562,9 +569,11 @@ test('a rolling number draws an odometer through the production worklet transfor
     saveLayer(paint) { layers.push(paint.filter); },
   };
   const { drawAsset, prepareAssetDrawing } = load('runtime/asset-draw.ts', {
+    './asset-repeat': load('runtime/asset-repeat.ts', {}, 'production'),
     './asset': runtime,
     './asset-layout': load('runtime/asset-layout.ts', {}, 'production'),
     './asset-mesh': load('runtime/asset-mesh.ts', {}, 'production'),
+    './asset-words': load('runtime/asset-words.ts', {}, 'production'),
     './asset-roll': load('runtime/asset-roll.ts', { './asset-unicode': load('runtime/asset-unicode.ts', {}, 'production') }, 'production'),
     './asset-ink': load('runtime/asset-ink.ts', { './asset-unicode': load('runtime/asset-unicode.ts', {}, 'production') }, 'production'),
     'react-native-skia': {
@@ -605,6 +614,7 @@ test('a row lays out by ink and draws its plate through the production worklet t
   const base64 = load('runtime/base64.ts', {}, 'production');
   const binary = load('runtime/asset-binary.ts', { './base64': base64 }, 'production');
   const runtime = load('runtime/asset.ts', {
+    './asset-repeat': load('runtime/asset-repeat.ts', {}, 'production'),
     './machine-schema.js': validator, '../templates/motion/motion': motion,
     './asset-image': load('runtime/asset-image.ts', { './base64': base64, './asset-binary': binary }, 'production'),
     './base64': base64, './asset-binary': binary,
@@ -657,9 +667,11 @@ test('a row lays out by ink and draws its plate through the production worklet t
   };
   const unicode = load('runtime/asset-unicode.ts', {}, 'production');
   const { drawAsset, prepareAssetDrawing } = load('runtime/asset-draw.ts', {
+    './asset-repeat': load('runtime/asset-repeat.ts', {}, 'production'),
     './asset': runtime,
     './asset-layout': load('runtime/asset-layout.ts', {}, 'production'),
     './asset-mesh': load('runtime/asset-mesh.ts', {}, 'production'),
+    './asset-words': load('runtime/asset-words.ts', {}, 'production'),
     './asset-roll': load('runtime/asset-roll.ts', { './asset-unicode': unicode }, 'production'),
     './asset-ink': load('runtime/asset-ink.ts', { './asset-unicode': unicode }, 'production'),
     'react-native-skia': {
@@ -685,6 +697,7 @@ test('a row on react-native-skia without extendedVisit falls back to advances an
   const base64 = load('runtime/base64.ts', {}, 'production');
   const binary = load('runtime/asset-binary.ts', { './base64': base64 }, 'production');
   const runtime = load('runtime/asset.ts', {
+    './asset-repeat': load('runtime/asset-repeat.ts', {}, 'production'),
     './machine-schema.js': validator, '../templates/motion/motion': motion,
     './asset-image': load('runtime/asset-image.ts', { './base64': base64, './asset-binary': binary }, 'production'),
     './base64': base64, './asset-binary': binary,
@@ -735,9 +748,11 @@ test('a row on react-native-skia without extendedVisit falls back to advances an
   };
   const unicode = load('runtime/asset-unicode.ts', {}, 'production');
   const { drawAsset, prepareAssetDrawing } = load('runtime/asset-draw.ts', {
+    './asset-repeat': load('runtime/asset-repeat.ts', {}, 'production'),
     './asset': runtime,
     './asset-layout': load('runtime/asset-layout.ts', {}, 'production'),
     './asset-mesh': load('runtime/asset-mesh.ts', {}, 'production'),
+    './asset-words': load('runtime/asset-words.ts', {}, 'production'),
     './asset-roll': load('runtime/asset-roll.ts', { './asset-unicode': unicode }, 'production'),
     './asset-ink': load('runtime/asset-ink.ts', { './asset-unicode': unicode }, 'production'),
     'react-native-skia': {

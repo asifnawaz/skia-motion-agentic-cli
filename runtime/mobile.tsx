@@ -92,7 +92,7 @@ function AssetPicture({ drawing, images, pose, snapshot, readOnUI, width, height
   // The machine writes a new snapshot every frame it runs, even when nothing drawn moves (a hold, a timer, a state that waits).
   // Bound text is read from it here and published only when a string changes, so the picture below is recorded again only when
   // the pose, a host channel or a bound string changes, not on every machine frame.
-  const texts = useSharedValue<Record<string, string>>({});
+  const texts = useSharedValue<Record<string, string | number>>({});
   useAnimatedReaction(
     () => {
       // The reaction subscribes to captured shared values, and readOnUI hides its snapshot.
@@ -100,16 +100,16 @@ function AssetPicture({ drawing, images, pose, snapshot, readOnUI, width, height
       let key = '';
       for (const name of drawing.textBindings ?? []) {
         const value = readOnUI(name);
-        if (typeof value === 'string') key += name + '\x01' + value + '\x02';
+        if (typeof value === 'string' || typeof value === 'number') key += name + '\x01' + value + '\x02';
       }
       return key;
     },
     (key, previous) => {
       if (key === previous) return;
-      const values: Record<string, string> = {};
+      const values: Record<string, string | number> = {};
       for (const name of drawing.textBindings ?? []) {
         const value = readOnUI(name);
-        if (typeof value === 'string') values[name] = value;
+        if (typeof value === 'string' || typeof value === 'number') values[name] = value;
       }
       texts.value = values;
     },
@@ -267,6 +267,8 @@ export type MotionClipOptions = AssetLayoutOptions & {
   reduced?: boolean;
   channels?: MotionSharedNumbers;
   text?: Readonly<Record<string, string>>;
+  /** Explicit numeric machine values for stateless drawing (for example, repeat counts). */
+  numbers?: Readonly<Record<string, number>>;
 };
 
 /**
@@ -289,10 +291,10 @@ export function drawMotionPose(
   canvas: SkCanvas, asset: LoadedMotionAsset, channels: Pose['channels'], options: MotionClipOptions,
 ): void {
   'worklet';
-  const text: Record<string, string> = {};
+  const text: Record<string, string | number> = {};
   for (const key of asset.drawing.textBindings ?? []) {
-    const value = options.text?.[key] ?? asset.machine.values?.[key]?.default;
-    if (typeof value === 'string') text[key] = value;
+    const value = options.text?.[key] ?? options.numbers?.[key] ?? asset.machine.values?.[key]?.default;
+    if (typeof value === 'string' || typeof value === 'number') text[key] = value;
   }
   drawAsset(canvas, asset.drawing, channels, options.width, options.height, asset.images, text, options);
 }

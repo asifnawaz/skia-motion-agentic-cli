@@ -185,6 +185,11 @@ channel name to animate the amount. Layer a feathered shape beneath a sharp one 
 glow, or offset a darker copy for a shadow. The mobile renderer uses Skia's blur mask.
 Use `skac asset guide feathering` for examples.
 
+For HTML Canvas ports, run `skac asset guide canvas-to-skac` and `skac asset sample canvas-loop`.
+For captioned videos or narrated lessons, start with `skac asset guide explainer` and
+[the visual verification workflow](docs/motion/explainer-verification.md). It separates effects the schema accepts
+from what PNG, browser preview, and the app actually verify.
+
 Embed a painted layer or sprite in the same `.skmotion` file with `skac asset image art.webp`.
 Put the output’s `uri` in the scene’s `images` map and reference it from an image node.
 Image layers can change opacity and move with their group. A group can use an animatable path to clip its
