@@ -27,6 +27,7 @@ type DrawableNode =
   | (Omit<Extract<AssetNode, { kind: 'group' }>, 'children'> & {
       children: readonly DrawableNode[];
       preparedClip?: SkPath;
+      layerBounds?: Box;
       cacheKey?: string;
       /** A row's embedded images' ink, as fractions of their boxes, by child; none for a host image slot. */
       rowParts?: readonly (Box | undefined)[];
@@ -525,6 +526,57 @@ function drawRoll(
   });
 }
 
+/** Conservative extent before rendering. Unknown/dynamic geometry keeps the full-layer path.
+ * For a Bézier path its control points enclose the curve. Include stroke joins and feathering.
+ */
+function fixedShapeBounds(node: DrawableNode): Box | undefined {
+  const extent = (n: string | number | undefined, fallback: number) => n === undefined ? fallback : typeof n === 'number' ? n : undefined;
+  if (node.kind === 'group') {
+    if (!node.layerBounds || node.anchor || typeof node.blur === 'string') return undefined;
+    const x = extent(node.x, 0), y = extent(node.y, 0), sx = extent(node.scaleX, 1), sy = extent(node.scaleY, 1), rotation = extent(node.rotation, 0);
+    if (x === undefined || y === undefined || sx === undefined || sy === undefined || rotation === undefined) return undefined;
+    const [l, t, r, b] = node.layerBounds;
+    const a = rotation * Math.PI / 180, cos = Math.cos(a), sin = Math.sin(a);
+    const corners = [[l, t], [l, b], [r, t], [r, b]].map(([u, v]) => [
+      x + u! * sx * cos - v! * sy * sin,
+      y + u! * sx * sin + v! * sy * cos,
+    ]);
+    // Layer filters are in the group's local space, before its transform.
+    return [Math.min(...corners.map((p) => p[0]!)), Math.min(...corners.map((p) => p[1]!)),
+      Math.max(...corners.map((p) => p[0]!)), Math.max(...corners.map((p) => p[1]!))];
+  }
+  if (node.kind === 'mesh' || node.kind === 'text') return undefined;
+  const feather = node.kind === 'image' ? 0 : extent(node.feather, 0);
+  if (feather === undefined) return undefined;
+  let pad = 4 * feather + 4;
+  if (node.kind === 'path') {
+    const stroke = extent(node.stroke?.width, 0);
+    if (stroke === undefined || !node.preparedPath) return undefined;
+    pad += stroke * 4;
+    let l = Infinity, t = Infinity, r = -Infinity, b = -Infinity;
+    for (const [, ...xy] of node.commands) for (let i = 0; i < xy.length; i += 2) {
+      const x = xy[i] as number, y = xy[i + 1] as number;
+      l = Math.min(l, x); r = Math.max(r, x); t = Math.min(t, y); b = Math.max(b, y);
+    }
+    return Number.isFinite(l + t + r + b) ? [l - pad, t - pad, r + pad, b + pad] : undefined;
+  }
+  const x = extent(node.x, 0), y = extent(node.y, 0), w = extent(node.width, 0), h = extent(node.height, 0);
+  if (x === undefined || y === undefined || w === undefined || h === undefined || w <= 0 || h <= 0) return undefined;
+  return [x - pad, y - pad, x + w + pad, y + h + pad];
+}
+
+function fixedGroupBounds(children: readonly DrawableNode[], blur: number): Box | undefined {
+  let union: Box | undefined;
+  for (const child of children) {
+    const b = fixedShapeBounds(child);
+    if (!b) return undefined;
+    union = union ? [Math.min(union[0], b[0]), Math.min(union[1], b[1]), Math.max(union[2], b[2]), Math.max(union[3], b[3])] : b;
+  }
+  if (!union) return undefined;
+  const pad = blur > 0 ? 4 * blur + 4 : 0;
+  return [union[0] - pad, union[1] - pad, union[2] + pad, union[3] + pad];
+}
+
 function prepareNode(
   node: AssetNode, images: AssetImages, shaders: Record<string, SkShader>, shadersByImage: Map<SkImage, SkShader>,
   provider: SkTypefaceFontProvider | undefined, textBindings: Set<string>, palette: Palette,
@@ -546,8 +598,12 @@ function prepareNode(
   if (node.kind === 'group') {
     if (node.repeat) textBindings.add(node.repeat.count.value);
     const { points: _points, ...drawing } = node;
-    return { ...drawing, preparedClip: prepared, ...((node.row || node.repeat || node.blend || node.blur !== undefined || typeof node.opacity === 'string' || (node.clip && !prepared)) && { cacheKey: `n${nextNodeKey++}` }), children: node.children.map((child) =>
-      prepareNode(child, images, shaders, shadersByImage, provider, textBindings, palette)) };
+    const children = node.children.map((child) => prepareNode(child, images, shaders, shadersByImage, provider, textBindings, palette));
+    const layerBounds = !node.row && !node.repeat && typeof node.blur !== 'string' ? fixedGroupBounds(children, node.blur ?? 0) : undefined;
+    const usesLayer = node.opacity !== undefined && node.opacity !== 1;
+    return { ...drawing, preparedClip: prepared, layerBounds,
+      ...((node.row || node.repeat || node.blend || node.blur !== undefined || usesLayer || (node.clip && !prepared)) && { cacheKey: `n${nextNodeKey++}` }),
+      children };
   }
   if (node.kind === 'mesh') {
     const image = images[node.image];
@@ -871,7 +927,7 @@ function layoutRow(
 }
 
 /** Composite a layer once so overlapping children do not become more opaque than their group. */
-function saveOpacityLayer(canvas: SkCanvas, alpha: number, key?: string, blend?: AssetBlend, sigma = 0): void {
+function saveOpacityLayer(canvas: SkCanvas, alpha: number, key?: string, blend?: AssetBlend, sigma = 0, bounds?: SkRect): void {
   'worklet';
   const record = paintRecord(key === undefined ? undefined : `layer|${key}`);
   const paint = record.paint;
@@ -883,7 +939,29 @@ function saveOpacityLayer(canvas: SkCanvas, alpha: number, key?: string, blend?:
     else if (record.blur) paint.setImageFilter(null);
     record.blur = sigma;
   }
-  canvas.saveLayer(paint);
+  canvas.saveLayer(paint, bounds);
+}
+
+/** Use measured glyph ink, not a guessed advance box. Backends without glyph visits keep the old unbounded path. */
+function measuredGlowBounds(paragraph: SkParagraph, key: string | undefined): Box | undefined {
+  'worklet';
+  return cached(key, () => {
+    const visit = (paragraph as unknown as WithVisit).extendedVisit;
+    if (typeof visit !== 'function') return undefined;
+    let l = Infinity, t = Infinity, r = -Infinity, b = -Infinity;
+    try {
+      visit.call(paragraph, (_line, run) => {
+        if (!run) return;
+        for (let i = 0; i < run.glyphs.length; i++) {
+          const p = run.positions[i]!, ink = run.bounds[i]!;
+          const x = p.x + run.origin.x + ink.x, y = p.y + run.origin.y + ink.y;
+          l = Math.min(l, x); t = Math.min(t, y);
+          r = Math.max(r, x + ink.width); b = Math.max(b, y + ink.height);
+        }
+      });
+    } catch { return undefined; }
+    return r > l && b > t && Number.isFinite(l + t + r + b) ? [l, t, r, b] : undefined;
+  });
 }
 
 function paintTextGlow(canvas: SkCanvas, node: AssetTextNode & { cacheKey?: string }, text: string, channels: Channels, x: number, y: number,
@@ -896,8 +974,19 @@ function paintTextGlow(canvas: SkCanvas, node: AssetTextNode & { cacheKey?: stri
   if (!alpha) return;
   const sigma = Math.min(MAX_FEATHER, Math.max(0, read(glow.sigma, channels)));
   const layer = alpha < 1 || sigma > 0;
-  if (layer) saveOpacityLayer(canvas, alpha, node.cacheKey === undefined ? undefined : `glow|${node.cacheKey}`, undefined, sigma);
-  makeParagraph({ ...node, fill: glow.color, gradient: undefined, cacheKey: node.cacheKey === undefined ? undefined : `glow|${node.cacheKey}` }, text, fonts).paint(canvas, x + read(glow.x, channels), y + read(glow.y, channels));
+  const key = node.cacheKey === undefined ? undefined : `glow|${node.cacheKey}`;
+  const style = { ...node, fill: glow.color, gradient: undefined, cacheKey: key };
+  const paragraph = makeParagraph(style, text, fonts);
+  const gx = x + read(glow.x, channels), gy = y + read(glow.y, channels);
+  if (layer) {
+    const k = paragraphKey(style, text);
+    const box = measuredGlowBounds(paragraph, k === undefined ? undefined : `glow-bounds|${k}`);
+    const pad = 4 * sigma + 4;
+    const bounds = box ? rectOf(key, gx + box[0] - pad, gy + box[1] - pad,
+      box[2] - box[0] + pad * 2, box[3] - box[1] + pad * 2).rect : undefined;
+    saveOpacityLayer(canvas, alpha, key, undefined, sigma, bounds);
+  }
+  paragraph.paint(canvas, gx, gy);
   if (layer) canvas.restore();
 }
 
@@ -959,7 +1048,11 @@ function drawNodes(
       if (node.clip) canvas.clipPath(node.preparedClip ?? makePath(node.clip, channels, node.cacheKey), ClipOp.Intersect, true);
       const sigma = Math.min(MAX_FEATHER, Math.max(0, read(node.blur, channels)));
       const layer = alpha < 1 || sigma > 0 || node.blend !== undefined;
-      if (layer) saveOpacityLayer(canvas, alpha, node.cacheKey, node.blend, sigma);
+      if (layer) {
+        const box = node.layerBounds;
+        const bounds = box ? rectOf(node.cacheKey, box[0], box[1], box[2] - box[0], box[3] - box[1]).rect : undefined;
+        saveOpacityLayer(canvas, alpha, node.cacheKey, node.blend, sigma, bounds);
+      }
       if (node.row) {
         const { moves, paragraphs } = layoutRow(canvas, node as RowGroup, channels, values, fonts, palette);
         node.children.forEach((child, index) => {

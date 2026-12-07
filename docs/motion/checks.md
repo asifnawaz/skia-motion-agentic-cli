@@ -97,3 +97,17 @@ Smoothness does not show on stills. Play the whole render once at real speed, an
 | compare's pixel facts (section 1) | the mp4, luma per frame | format, blank frames, jerk, peak, longest still run | a whole-frame mean: a small move on a small character can read still, so look at the frames before trusting `longest_still_s` | reported, not a rule |
 
 No check judges beauty. A look at the end still is still required.
+
+### Check drawing cost on the target device
+
+A small pack is not necessarily a cheap frame. Use `skac asset cost` with the
+actual fonts, viewport and representative times to rank scene complexity.
+Bounds are used for offscreen effects only where the renderer can derive a
+conservative extent, including stroke and blur padding. Dynamic or unsupported
+geometry still takes the unbounded path; there is no automatic quality reduction.
+
+For a live audio-driven scene, measure uninterrupted playback on the target
+phone, not just frames around seek controls. Compare deadline misses and
+longest no-update interval at the same display and redraw rates. Verify
+pause, backward seek and audio sync separately. Host CanvasKit timings are
+not native frame times.

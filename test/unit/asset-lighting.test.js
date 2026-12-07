@@ -101,3 +101,26 @@ test('a grain image in an overlay group uses its group alpha only once', async (
   const svg = readFileSync((await execute(['asset', 'frame', packed.file, '--out=grain.svg'], cwd)).file, 'utf8');
   assert.match(svg, /<g style="mix-blend-mode:overlay">/);
 });
+
+test('tight offscreen bounds preserve an overlapping, blurred group under rotation and reflection', async () => {
+  const art = (x) => [
+    rect(0, 0, 180, 120, '#152440'),
+    { kind: 'group', x: 94, y: 40, scaleX: -1.25, scaleY: 1.1, rotation: 26, opacity: 0.55, blur: 6, blend: 'screen',
+      children: [
+        rect(x, 3, 31, 19, '#E04020'),
+        rect(17, 10, 29, 20, '#668AFF'),
+        { kind: 'path', commands: [['M', -8, -3], ['L', 14, 4], ['L', -4, 12]], stroke: { color: '#FAEDBD', width: 5 } },
+      ] },
+  ];
+  const tight = fixture(art(1), true);
+  // A channel-dependent child conservatively falls back to unbounded composition.
+  const fallback = fixture(art('strength'), true);
+  const a = await png(tight.cwd, tight.path, 200, 'tight.png');
+  const b = await png(fallback.cwd, fallback.path, 200, 'fallback.png');
+  let maximum = 0;
+  for (let y = 0; y < 120; y++) for (let x = 0; x < 180; x++) {
+    const lhs = a(x, y), rhs = b(x, y);
+    for (let c = 0; c < 4; c++) maximum = Math.max(maximum, Math.abs(lhs[c] - rhs[c]));
+  }
+  assert.ok(maximum <= 1, `largest per-channel difference: ${maximum}`);
+});
