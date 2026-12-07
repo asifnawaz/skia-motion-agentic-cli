@@ -187,3 +187,23 @@ test('a MotionPicture records a new picture only when what it draws changes, not
   exports.MotionPicture({ ...props, width: 300 });
   assert.equal(state.pictures, atEnd + 2, 'a new size records one');
 });
+
+test('deep mobile art does not put unset paint, path or clip handles into Worklets captures', () => {
+  const { exports } = harness();
+  const asset = JSON.parse(source);
+  const stroke = { kind:'path', commands:[['M',0,0],['L',10,10]], stroke:{color:'#FFFFFF',width:2} };
+  const rect = { kind:'ellipse', x:0, y:0, width:20, height:20, fill:'#FFFFFF' };
+  let nested = { kind:'group', children:[stroke,rect] };
+  for (let i=0;i<14;i++) nested={kind:'group',children:[nested]};
+  asset.artboard.nodes = [nested];
+  const loaded = exports.loadMotionAsset(JSON.stringify(asset));
+  let child = loaded.drawing.artboard.nodes[0];
+  for (let i=0;i<14;i++) {
+    assert.equal(Object.hasOwn(child, 'preparedClip'), false);
+    child=child.children[0];
+  }
+  assert.equal(Object.hasOwn(child.children[0], 'preparedPaint'), false);
+  assert.equal(Object.hasOwn(child.children[0], 'preparedPath'), true);
+  assert.equal(Object.hasOwn(child.children[1], 'preparedPath'), false);
+  assert.equal(Object.hasOwn(child.children[1], 'preparedPaint'), true);
+});

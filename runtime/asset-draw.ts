@@ -29,7 +29,7 @@ type DrawableNode =
       preparedClip?: SkPath;
       cacheKey?: string;
       /** A row's embedded images' ink, as fractions of their boxes, by child; none for a host image slot. */
-      rowParts?: readonly (Box | undefined)[];
+      rowParts?: Readonly<Partial<Record<number, Box>>>;
     })
   | DrawableMesh
   | (AssetTextNode & { paragraph?: SkParagraph; cacheKey?: string })
@@ -546,7 +546,7 @@ function prepareNode(
   if (node.kind === 'group') {
     if (node.repeat) textBindings.add(node.repeat.count.value);
     const { points: _points, ...drawing } = node;
-    return { ...drawing, preparedClip: prepared, ...((node.row || node.repeat || node.blend || node.blur !== undefined || typeof node.opacity === 'string' || (node.clip && !prepared)) && { cacheKey: `n${nextNodeKey++}` }), children: node.children.map((child) =>
+    return { ...drawing, ...(prepared && { preparedClip: prepared }), ...((node.row || node.repeat || node.blend || node.blur !== undefined || typeof node.opacity === 'string' || (node.clip && !prepared)) && { cacheKey: `n${nextNodeKey++}` }), children: node.children.map((child) =>
       prepareNode(child, images, shaders, shadersByImage, provider, textBindings, palette)) };
   }
   if (node.kind === 'mesh') {
@@ -565,16 +565,21 @@ function prepareNode(
       if (typeof x === 'string') (positionChannels ??= new Set<string>()).add(x);
       if (typeof y === 'string') (positionChannels ??= new Set<string>()).add(y);
     }
+    const { pins: _sourcePins, ...drawing } = node;
     return {
-      ...node, pins, cacheKey: `n${nextNodeKey++}`,
-      fixedPositions: positionChannels ? undefined : node.vertices.map((vertex) => meshPosition(vertex, {})),
-      positionChannels: positionChannels && Array.from(positionChannels),
-      textureCoords: image ? meshTextureCoords(node, image) : undefined,
+      ...drawing, ...(pins?.length && { pins }), cacheKey: `n${nextNodeKey++}`,
+      ...(positionChannels
+        ? { positionChannels: Array.from(positionChannels) }
+        : { fixedPositions: node.vertices.map((vertex) => meshPosition(vertex, {})) }),
+      ...(image && { textureCoords: meshTextureCoords(node, image) }),
     };
   }
   if (node.kind === 'image') return { ...node, cacheKey: `n${nextNodeKey++}` };
   // Every shape gets a key: an animated fill or any stroke reuses one paint per node instead of making one each frame.
-  return { ...node, preparedPath: prepared, preparedPaint: preparePaint(node, palette), cacheKey: `n${nextNodeKey++}` };
+  // Leave optional native handles absent. Some Worklets versions mistake an explicit
+  // undefined deep inside the capture for a cyclic reference.
+  const paint = preparePaint(node, palette);
+  return { ...node, ...(prepared && { preparedPath: prepared }), ...(paint && { preparedPaint: paint }), cacheKey: `n${nextNodeKey++}` };
 }
 
 declare const __DEV__: boolean | undefined;
@@ -650,8 +655,12 @@ export function prepareAssetDrawing(asset: DrawableMotionAsset, images: AssetIma
     if (node.kind !== 'group') return node;
     const children = node.children.map(withParts);
     if (!node.row) return { ...node, children };
-    const rowParts = node.children.map((child) => (child.kind === 'image' && !asset.imageSlots?.[child.image] ? asset.imageInk?.[child.image] as Box | undefined : undefined));
-    return { ...node, children, rowParts };
+    const rowParts: Partial<Record<number, Box>> = {};
+    node.children.forEach((child, index) => {
+      const ink = child.kind === 'image' && !asset.imageSlots?.[child.image] ? asset.imageInk?.[child.image] : undefined;
+      if (ink) rowParts[index] = ink as Box;
+    });
+    return { ...node, children, ...(Object.keys(rowParts).length && { rowParts }) };
   };
   const nodes = asset.artboard.nodes.map((node) => withParts(prepareNode(node, images, shaders, shadersByImage, fontProvider, textBindings, palette)));
   return {
