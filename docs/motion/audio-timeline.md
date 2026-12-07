@@ -56,3 +56,5 @@ and `sampleAudioMotionTimeline` from `skia-motion-runtime/audio-timeline` for cu
 
 Ship the motion file and audio separately if their combined bytes exceed the pack cap. The
 same media clock and cue sheet work whether the host audio is bundled, cached or streamed.
+
+For an authored cue sheet, preparation keeps bounded state snapshots at every 32 cues (keeping simultaneous cues together). A timeline without writes or transitions pre-enters its layers once, and reuse avoids copying layer state at each frame. Drawing, effects and audio decoding are separate costs; these optimisations do not cache raster frames.

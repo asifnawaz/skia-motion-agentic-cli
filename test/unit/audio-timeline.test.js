@@ -54,6 +54,50 @@ test('external media time replays whole machines with loop layers, seeks and exa
   assert.throws(() => prepareAudioMotionTimeline(machine, clips, 1200, [{ name: 'show', ms: 1201 }]), /exceeds/);
 });
 
+test('prefilled cue checkpoints preserve atomic events and produce the same pose on backward seeks', () => {
+  const machine = { schema: 'skac.machine/1', values: { spin: { type: 'trigger' }, flash: { type: 'trigger' } }, layers: [
+    { name: 'spin', entry: 'a', states: { a: { clip: 'a' }, b: { clip: 'b' } },
+      transitions: [{ from: 'a', to: 'b', when: [['spin']] }, { from: 'b', to: 'a', when: [['spin']] }] },
+    { name: 'flash', entry: 'a', states: { a: { clip: 'empty' }, b: { clip: 'flash' } },
+      transitions: [{ from: 'a', to: 'b', when: [['flash']] }] },
+  ] };
+  const clips = { a: { ms: 150, play: (t) => ({ channels: { x: t } }) },
+    b: { ms: 150, play: (t) => ({ channels: { x: t + 200 } }) },
+    empty: { ms: 0, play: () => ({ channels: { glow: 0 } }) },
+    flash: { ms: 250, play: (t) => ({ channels: { glow: 1 - t / 250 } }) } };
+  const cues = Array.from({ length: 90 }, (_, i) => ({ name: 'spin', ms: (i + 1) * 100 }));
+  cues.splice(32, 0, { name: 'flash', ms: 3200 });
+  const timeline = prepareAudioMotionTimeline(machine, clips, 10000, cues);
+  assert.equal(timeline.checkpoints.length, 2);
+  assert.equal(timeline.checkpoints[0].nextCue, 33);
+  const cold = { ...timeline, checkpoints: [] };
+  let last;
+  for (const at of [0, 3199, 3200, 3275, 7000, 9000, 3200, 1200, 8000]) {
+    const optimized = sampleAudioMotionTimeline(timeline, clips, at, last);
+    assert.deepEqual(optimized, sampleAudioMotionTimeline(cold, clips, at));
+    last = optimized.state;
+  }
+});
+
+test('transition-free layered media prefills entry once and preserves looping and exact final poses', () => {
+  const machine = { schema: 'skac.machine/1', layers: [
+    { name: 'rain', entry: 'fall', states: { fall: { clip: 'drop', loop: 'loop' } } },
+    { name: 'caption', entry: 'appear', states: { appear: { clip: 'letter' } } },
+  ] };
+  const clips = { drop: { ms: 200, play: (t) => ({ channels: { rain: t } }) },
+    letter: { ms: 300, play: (t) => ({ channels: { letter: t } }) } };
+  const timeline = prepareAudioMotionTimeline(machine, clips, 1200);
+  assert.ok(timeline.steady);
+  const cold = { ...timeline, steady: undefined };
+  let prev;
+  for (const at of [0, 16, 100, 210, 510, 1200, 290, 1, 998]) {
+    const sampled = sampleAudioMotionTimeline(timeline, clips, at, prev);
+    assert.deepEqual(sampled, sampleAudioMotionTimeline(cold, clips, at));
+    assert.equal(sampled.state.snapshot.layers, timeline.steady.layers);
+    prev = sampled.state;
+  }
+});
+
 function wav() {
   const b = Buffer.alloc(16044);
   b.write('RIFF'); b.writeUInt32LE(b.length - 8, 4); b.write('WAVEfmt ', 8);
