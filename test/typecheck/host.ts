@@ -4,3 +4,4 @@ export * as player from 'skia-motion-runtime';
 export * as machine from 'skia-motion-runtime/machine';
 export * as expo from 'skia-motion-runtime/expo';
 export * as expoAudio from 'skia-motion-runtime/expo-audio';
+export * as audioTimeline from 'skia-motion-runtime/audio-timeline';

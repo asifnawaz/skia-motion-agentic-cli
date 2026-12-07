@@ -82,6 +82,9 @@ jobs:
           source="$(node scripts/prepare-onetake-fixture.js "$fixture")"
           printf 'SKAC_ONETAKE_SOURCE=%s\n' "$source" >> "$GITHUB_ENV"
       - run: npm run test:unit
+      - name: Compare the portable C++ sampler with the reference
+        if: matrix.node == 22
+        run: npm run test:native-sampler
 
   typecheck:
     name: Typecheck runtime as an app

@@ -91,7 +91,10 @@ export function aimLandings(runtime, text, boards, { visual = (asset) => asset, 
       const values = Object.fromEntries(Object.entries(parsed.machine.values ?? {}).map(([name, value]) => [name, value.default]));
       const boxes = runtime.assetInkBoxes(parsed, pose, values, textExtent ?? ((textNode) => runtime.declaredText(textNode)), parsed.artboard, imageInk);
       const from = boxes.get(nodeAt)?.box;
-      const to = boxes.get(targetAt)?.box;
+      const target = boxes.get(targetAt);
+      const to = landing.word === undefined ? target?.box : target?.box && target.text?.words?.[landing.word];
+      if (landing.word !== undefined && !to) fail(`landing ${landing.node}: ${landing.target} word ${landing.word} has no visible measured bounds`,
+        'set wordAnchors: true and use an embedded font or --font; check the word index, clipping and line budget');
       if (!from || !to) fail(`landing ${landing.node}: ${from ? landing.target : landing.node} draws nothing at ${t_ms} ms in clip "${clipName}"`, 'both must be on screen where the flight ends');
       return { node: centre(from), target: centre(to) };
     };

@@ -90,7 +90,7 @@ test('text layout checks sampled bound, multiline, RTL, and unavailable text', a
     engine: 'skia-paragraph', viewport: { width: 360, height: 640 },
     samples: 4, measured: 6, unmeasured: 2, overflow: 3,
   });
-  const [bound, newline, narrowRtl, missing, system] = checked.warnings;
+  const [bound, newline, narrowRtl, missing, system] = checked.warnings.filter(({ code }) => code === 'text-overflow' || code === 'text-layout-unavailable');
   assert.equal(bound.where, 'artboard.nodes[0].children[0]');
   assert.equal(bound.text, '+1,250 XP gained today');
   assert.equal(bound.t_ms, 220);
@@ -176,7 +176,8 @@ test('host-only exports omit fonts and support offline preview, text QA, and unp
       [['missing-font-slots', ['Counter']], ['missing-font-slots', ['Label']]]);
     // With no --font the preview draws the slots in the default face, as the app does, and says so.
     const plain = run('preview', host.file, `--out=plain-${format}.preview.html`);
-    assert.deepEqual(plain.warnings.map(({ code, slots }) => [code, slots]), [['font-slot-fallback', ['Counter', 'Label']]]);
+    assert.deepEqual(plain.warnings.map(({ code, slots }) => [code, slots]),
+      [['font-slot-fallback', ['Counter', 'Label']], ['svg-text-approximate', undefined]]);
     assert.throws(() => run('preview', host.file, '--font=Unknown=Label.ttf'), /unknown font slot/);
     assert.throws(() => run('preview', host.file, mappings[0], mappings[0]), /duplicate --font/);
     const checked = await run('check', host.file, '--text-layout', ...mappings);
@@ -319,7 +320,7 @@ test('binary bundles deduplicate media and round trip through the CLI without ch
     schema: 'skac.bundle/1', name: 'CompactBundle', defaultArtboard: 'full',
     audio: { reveal: cue }, artboards: { full: visual, thumb: thumbnail },
   }));
-  const json = run('pack', file, '--out=plain.skmotion');
+  const json = run('pack', file, '--format=json', '--out=plain.skmotion');
   const binary = run('pack', file, '--out=compact.skmotion', '--format=binary');
   const repeat = run('pack', file, '--out=repeat.skmotion', '--format=binary');
   const bytes = readFileSync(binary.file);
@@ -417,7 +418,7 @@ test('artboard bundles pack every board and expose bound text, semantics, audio 
   delete visual.fonts;
   delete visual.audio;
   write(file, JSON.stringify(bundle));
-  const packed = run('pack', file);
+  const packed = run('pack', file, '--format=json');
   assert.deepEqual(packed.artboards, ['reward', 'thumbnail']);
   const packedBundle = JSON.parse(readFileSync(packed.file, 'utf8'));
   assert.equal(packedBundle.audio.cue, bundle.audio.cue);
@@ -473,7 +474,7 @@ test('packed artboards share Allo and preview image slots and host-clock strokes
     schema: 'skac.bundle/1', name: 'ProgressViews', defaultArtboard: 'full', artboards: { full: visual, thumbnail },
   };
   write(file, JSON.stringify(bundle));
-  const { file: packedFile } = run('pack', file);
+  const { file: packedFile } = run('pack', file, '--format=json');
   const packed = JSON.parse(readFileSync(packedFile, 'utf8'));
   assert.equal(Object.keys(packed.fonts).length, 1);
   const [family] = Object.keys(packed.fonts);

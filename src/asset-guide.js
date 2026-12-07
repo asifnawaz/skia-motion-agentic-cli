@@ -1,21 +1,74 @@
+const canvasPort = {
+  summary: 'Port HTML/Canvas 2D artwork to editable Skac motion and render or ship it.',
+  searchTerms: ['Canvas API', 'video export', 'looping layers', 'rain', 'particles', 'opacity', 'gradient', 'text metrics', 'captions', 'audio sync'],
+  docs: 'skac docs motion/canvas-to-skac',
+  commands: [
+    'skac asset sample canvas-loop',
+    'skac asset check canvas-loop.motion.json',
+    'skac asset pack canvas-loop.motion.json',
+    'skac asset preview canvas-loop.skmotion --duration-ms=1200',
+    'skac asset storyboard canvas-loop.skmotion --trace=0,100,350,400,500,800,1100 --size=128x128',
+    'skac asset video canvas-loop.skmotion --duration-ms=1200 --fps=20',
+  ],
+  equivalents: {
+    globalAlpha: { field: 'opacity', guide: 'text' },
+    globalCompositeOperation: { field: 'blend', guide: 'lighting', lighter: 'plus' },
+    shadowBlur: { field: 'glow, blur or feather', guide: 'lighting' },
+    setLineDash: { field: 'stroke.dash.intervals', guide: 'format' },
+    lineDashOffset: { field: 'stroke.dash.phase', guide: 'format' },
+    createLinearGradient: { field: 'fill for shapes, gradient for text', docs: 'skac docs motion/gradients' },
+    createRadialGradient: { field: 'fill for shapes, gradient for text', docs: 'skac docs motion/gradients' },
+    measureText: { command: 'skac asset check scene.motion.json --text-layout --font=Name=font.ttf', guide: 'font-slots' },
+    highlightWord: { field: 'wordMark and wordAnchors', guide: 'word-marks', note: 'Background mark and measured anchor, not inline glyph recolouring.' },
+  },
+  limits: [
+    'Render the machine with --duration-ms, not an isolated --clip, to preserve simultaneous layers.',
+    'For reusable effects across scenes, see skac asset guide shared-kit.',
+    'Use distinct layer channels; repeat a seamless tile rather than bake all frames. No emitter, per-copy clock, or arbitrary Canvas scripts.',
+    'Layout checks do not return standalone text metrics or caption reading-time intervals.',
+    'Use the HTML/SVG preview for fast timing and input review. Check CanvasKit storyboard frames for shaped text, glow and compositing fidelity.',
+    'Run skac compare reference.mp4 candidate.mp4 --review --out=review.png to find missed motion and the most different shots.',
+    'Compare decoded video frames at matching times. Verify audio separately; exact video parity excludes sound.',
+    'Check the installed runtime. Legacy container flags do not enable new drawing fields on an old runtime.',
+  ],
+};
+
 const topics = {
+  'shared-kit': {
+    summary: 'Reuse pure-code 2D effects across independent scenes, like an animation kit.',
+    searchTerms: ['master file', 'child scenes', 'asset library', 'templates', 'rain', 'lightning', 'glow', 'shared geometry', 'storage', 'Canvas'],
+    docs: 'skac docs motion/shared-kit',
+    import: 'skia-motion-agentic-cli/src/authoring-kit.js',
+    commands: [
+      'skac asset sample kit-street',
+      'skac asset sample kit-observatory',
+      'skac asset pack kit-street.motion.json',
+      'skac asset storyboard kit-street.skmotion --trace=0,200,430',
+    ],
+    notes: [
+      'Each child imports the same build-time helpers. Packed assets contain ordinary nodes and clips, not executable code.',
+      'Use independently timed tiled layers for rain depth instead of one baked track per drop. A layer is not a particle simulation.',
+      'Sharing authoring code is not cross-file storage deduplication. Measure packed bytes separately.',
+    ],
+  },
+  'canvas-to-skac': canvasPort,
   workflow: {
     steps: [
       'Describe the subject, the mobile viewport, and what the user should read first.',
       'Draw one resting silhouette at actual phone size. Block large shapes first. Add contours, small details, and a light direction once the silhouette reads.',
       'Draw the important poses before adding in-betweens. Use a shared pivot for connected parts and hold the endpoint long enough to read.',
       'Wire game or app inputs to named states. Place visual cues on state entry. Keep score, answers, ammo and other authoritative data in the host.',
-      'Run asset check on the JSON source, replay repeated and interrupted inputs with asset trace, then open selected asset frame SVGs and refine. Check fails when a flown piece misses its declared landing or a piece rests on text (see the landings guide).',
+      'Run asset check on the JSON source, replay repeated and interrupted inputs with asset trace, then inspect selected asset frame --out=frame.png renders and refine. Check fails when a flown piece misses its declared landing or a piece rests on text (see the landings guide).',
       'Run asset pack and load the resulting file with MotionPlayer from skia-motion-runtime. See the binary guide for compact exports and app loading.',
       'Run asset preview against the packed file to test inputs and viewport sizes offline in a browser.',
     ],
     examples: ['skac asset sample versus-hud', 'skac asset sample game-hud', 'skac asset sample reward-counter', 'skac asset sample sprout'],
-    topics: ['format', 'binary', 'text', 'hud', 'character', 'lighting', 'feathering', 'images', 'mesh', 'masking', 'attachments', 'landings', 'plates', 'row', 'roll', 'chain', 'layout', 'playback', 'performance', 'migrate'],
   },
   binary: {
     steps: [
       'Keep an editable .motion.json source. Pack with --format=binary to store embedded media as bytes and share exact duplicates.',
-      'Upgrade the runtime before shipping binary files. JSON remains the default pack format.',
+      'Use --format=compact for dense tracks: exact decimal keys are stored as deltas, and unpack restores the same timestamps, values, easings and audio. Files requiring more precision retain their original JSON keys. Older runtimes cannot read compact packs.',
+      'The default auto mode uses compact only if the tracks save at least 256 bytes or ordinary binary would exceed the size cap. Otherwise pack keeps JSON where it fits, while build keeps ordinary binary. Use --format=binary or --format=json explicitly for older runtimes.',
       'Check and preview the packed .skmotion file. Binary and JSON files use the same scene and state machine.',
       'For Expo use useExpoMotionAsset. In other React Native apps, pass the file as a Uint8Array to loadMotionAsset or MotionPlayer. Read the file as bytes.',
       'Recover editable JSON with asset unpack. If the expanded file exceeds the authoring budget, keep the binary file for playback.',
@@ -27,14 +80,60 @@ const topics = {
       'skac asset unpack scene.skmotion --out=scene.recovered.motion.json',
     ],
   },
+  'word-marks': {
+    support: 'CanvasKit PNG and Skia runtime. SVG frames and HTML preview cannot verify shaped word marks.',
+    text: { id: 'ayah', kind: 'text', text: 'مِن شَرِّ مَا خَلَقَ', direction: 'rtl', x: 30, y: 25, width: 160, fontSize: 26,
+      maxLines: 2, fill: '#121212', fonts: ['Arabic'], wordAnchors: true, wordMark: { word: 0, fill: '#FFD660', opacity: 'highlight' } },
+    channels: { highlight: 0 },
+    keyframes: { highlight: [[0, 0], [190, 1]] },
+    landings: [{ node: 'card', target: 'ayah', word: 0, aim: true }],
+    notes: [
+      'wordMark draws a background behind one word in a single shaped paragraph. Index from zero in logical order, not left-to-right screen order. Whitespace separates words; punctuation is not stripped.',
+      'wordMark.word can bind to a declared channel carrying whole numbers. Hold the index and animate opacity separately. A missing, clipped or fractional index cannot highlight a word.',
+      'Set wordAnchors: true on the target and use landing.word to aim or check a named word. A missing or unmeasured target fails rather than substituting the paragraph. Supply the real font or host font slot.',
+      'Use minFontSize to shrink to maxLines only within a readable floor. Check textLayout.fit and textLayout.overflow. Page a long verse if it still overflows; never silently omit text.',
+    ],
+    verification: [
+      'skac asset check explainer.motion.json --strict --text-layout --font=Arabic=./arabic.ttf',
+      'skac asset frame explainer.motion.json --trace=95 --font=Arabic=./arabic.ttf --out=highlight-mid.png',
+    ],
+  },
+  explainer: {
+    guides: { canvasPort: 'canvas-to-skac', text: 'text', opacity: 'text', highlight: 'word-marks', landings: 'landings', wrap: 'row', repeatedNodes: 'repeat', audio: 'playback', lighting: 'lighting' },
+    surfaces: {
+      schema: 'asset check validates fields and reports measured layout and collisions with the provided fonts',
+      png: 'CanvasKit renders shaped text, word marks, opacity and Skia lighting; inspect actual pixels',
+      svg: 'approximate; cannot prove shaped paragraphs, text effects or word marks',
+      htmlPreview: 'SVG-based control and audio timing preview; not a pixel reference',
+      device: 'verification is separate; run the packed file on the consuming runtime and check audio sync and frame pacing',
+    },
+    appPlayback: { component: 'MotionTimelinePicture', clock: 'host media position in milliseconds', docs: 'skac docs motion/audio-timeline' },
+    notSupported: ['3D scene nodes', 'arbitrary rich text styling', 'branching tree layout', 'particle spawn and lifetime simulation'],
+    steps: [
+      'Check the installed CLI and runtime versions before choosing fields. New fields are not evidence the released runtime supports them.',
+      'Use the built-in guide examples instead of guessing syntax. Validate with asset check --strict --text-layout at the real font, viewport, and inputs.',
+      'Verify pause, replay and a seek across one audio cue. Inspect CanvasKit PNGs at the start, midpoint and end of every risky transition. An SVG receipt is not evidence for paragraph layout.',
+      'For migration from Canvas, read skac docs motion/canvas-to-skac. For video verification, read skac docs motion/video-parity. Use asset video to render the packed scene with audio; do not claim 1:1 based on an isolated frame or scaled preview.',
+      'Compare both English and Urdu at the smallest supported width. Report overflow, unmeasured fonts and omitted rendering as unresolved, not passes.',
+      'Pack and exercise the same inputs on the consuming runtime. Distinguish a tested PNG/preview from verified Android or iOS playback.',
+    ],
+  },
   text: {
     binding: { kind: 'text', text: { value: 'xpLabel' }, x: 12, y: 12, width: 140, fontSize: 30, maxLines: 1, fill: '#FFFFFF' },
     machineValues: { xpLabel: { type: 'string', default: '+0 XP' } },
     tabularFigures: { fontFeatures: [{ name: 'tnum', value: 1 }] },
+    fade: {
+      node: { kind: 'text', text: 'Day', x: 12, y: 12, width: 120, fontSize: 24, fill: '#FFFFFF', opacity: 'labelAlpha' },
+      channels: { labelAlpha: 0 },
+      clip: { ms: 190, tracks: { labelAlpha: [[0, 0], [190, 1]] } },
+    },
     steps: [
       'A real text node can show digits, localized labels, and punctuation. Bind text to a string machine value. Format numeric amounts in app code.',
       'From a Reanimated worklet, call the mounted MotionPlayer handle’s setOnUI("xpLabel", label). Update when the visible count changes. From normal app code use set or setValues.',
       'For MotionPicture in an existing Skia Canvas, supply text={{ xpLabel: label }} along with the named clip, width, height and shared timeMs. See docs app for the choice of player.',
+      'A text node or group can use opacity: give a number from 0 to 1 or a declared channel. Animate that channel to fade. Group opacity composites the children together, including row plates; it does not move or reflow the layout.',
+      'A shape, image, mesh, text, or group opacity is a rendering property. A long-fade or crossfade motion warning is a separate style check, not an unsupported field or a runtime limit.',
+      'SVG frames and the HTML preview do not verify paragraph wrapping or word marks. Use asset frame --out=frame.png or asset storyboard and inspect the packed asset at the same input and time.',
       'maxLines accepts 1 through 16 and defaults to 1. Native paragraphs can ellipsize when they exceed this budget. Run asset check --text-layout with representative strings and trace times.',
       'Read textLayout and warnings. text-overflow identifies the node, first sampled time, label, authored width, and line budget. text-layout-unavailable identifies a platform font or missing glyphs.',
       'Use fontFeatures for up to 16 distinct four-character OpenType tags. Use tnum with value 1 for equal digit advances in a supporting font such as Allo Regular. The native app needs a runtime that supports the field.',
@@ -178,6 +277,9 @@ const topics = {
       'Inspect the installed runtime manifest, not this CLI version alone; see skac docs upgrade.',
       'skacRuntime.trackSampler=cpp-indexed requires the app to install the indexed C++ JSI binding before loading assets and rebuild its native app. No TypeScript sampler fallback.',
       'asset preview runs the CLI browser reference renderer. It does not prove native app playback.',
+      'Render a packed scene directly to fixed-clock MP4 with asset video. Add --audio for an embedded track or --audio-file for an existing local recording. Check the streams and watch around the cues; see skac docs motion/asset-video.',
+      'Preview an audio-driven trigger sequence with --audio-timeline=cues.json. The sidecar names one resource, file or HTTPS url and cues [{ name, ms }]. Verify pause and rewind on the media clock; see skac docs motion/audio-timeline.',
+      'A MotionPicture timeMs can follow the host audio clock exactly. For motion state-machine cues use the createAudioCueCursor helper from skia-motion-runtime/audio-timeline; the host still owns audio playback and seek-state restoration.',
     ],
     clock: { name: 'beat', settings: { step_hz: 60 }, layer: { clock: 'beat' } },
     runtime: [
@@ -192,7 +294,7 @@ const topics = {
       'Bound text, rows and rolling numbers are laid out once per distinct string and kept in a small cache on the drawing thread. A string that changes every frame (a millisecond timer) is laid out every frame: round it to what the eye reads.',
       'Images passed to drawAsset, drawMotionClip or MotionPicture at draw time are drawn as given, even when they differ from the images the asset was prepared with.',
     ],
-    commands: ['skac asset preview scene.skmotion', 'skac asset preview scene.skmotion --artboard=reward --size=360x640'],
+    commands: ['skac asset preview scene.skmotion', 'skac asset preview scene.skmotion --artboard=reward --size=360x640', 'skac asset preview scene.skmotion --audio-timeline=cues.json'],
   },
   hud: {
     drawing: [
@@ -227,8 +329,21 @@ const topics = {
       'Choose a material and light direction before choosing colors. Keep the cool shadow and warm highlight readable at phone size.',
       'Place the radial center off-center. Name its x or y channel and bind a machine blend to the host light input.',
       'The light center follows its group transform. Drive the input from game state or a gesture and compare both ends of its range.',
+      'Linear and radial fills accept 2 to 16 hex colors. Add positions with one nondecreasing number from 0 to 1 per color; omitted positions distribute stops evenly. Geometry is in parent space, can bind to channels, and coincident linear endpoints paint the final color.',
+      'For gradient lettering, keep text.fill as a solid color and add text.gradient with the same linear object and numeric endpoints relative to the paragraph origin. It colors the whole paragraph without changing glyph layout. Rolling numbers and animated gradient coordinates on text are not supported. Use the text opacity channel to fade the whole gradient.',
+      'Use blend: "screen", "plus", "multiply" or "overlay" on a path, ellipse, roundRect or group. To blend an image, wrap it in a group (for example {blend: "overlay", opacity: 0.05} for grain), and draw the intended backdrop first.',
+      'Use blur on a group for one Gaussian blur on all its children. Give sigma in artboard points, 0–64, or bind a channel. For a halo or drop shadow behind upright text, use text.glow {color, sigma, opacity?, x?, y?}. The offset and opacity may also be channels; rolling numbers do not support glow.',
+      'Verify layering on explicit artwork behind the effect. Check or pack with the matching runtime, then render PNGs before, during and after; SVG uses browser approximation. Text bounds measure glyph ink, not glow or group blur. Review bloom around text and screen edges as a separate visual check.',
     ],
     fill: { kind: 'radial', x: 'lightX', y: -83, radius: 108, colors: ['#FFFAC1', '#D88A40'] },
+    linearShapeFill: { kind: 'linear', x1: 0, y1: 0, x2: 'lightX', y2: 180,
+      colors: ['#040912', '#07141F', '#0A1A22'], positions: [0, 0.55, 1] },
+    imageOverlay: { kind: 'group', blend: 'overlay', opacity: 0.05,
+      children: [{ kind: 'image', image: 'Grain', x: 0, y: 0, width: 390, height: 844 }] },
+    linearText: { kind: 'text', text: 'Dawn', x: 40, y: 120, width: 180, fontSize: 28, fill: '#D88A40',
+      gradient: { kind: 'linear', x1: 0, y1: 0, x2: 0, y2: 30, colors: ['#FFFAC1', '#D88A40'] } },
+    verifyGradient: ['skac asset check scene.motion.json --strict --text-layout', 'skac asset frame scene.motion.json --trace=0 --out=first.png', 'skac asset frame scene.motion.json --trace=190 --out=last.png'],
+
     example: 'skac asset frame sprout.motion.json --trace=120 --commands "light=1@0.1"',
   },
   feathering: {
@@ -318,6 +433,8 @@ const topics = {
       'Asset check judges a landing where the piece stops travelling: the last change of an x or y channel on the piece, inside it or above it. Scale and opacity are left out, so a piece that shrinks into its target is judged where it arrived. A switch to another clip, such as the return to idle, is not travel. Give at, a marker name or a time in ms, to judge another moment, and always for a piece a looping clip moves.',
       'The piece passes when its centre lies inside the target\'s box widened by tolerance points (default 0). The error names the piece, the target, the distance in points and the time.',
       'Rule skac/text-clear: no drawn piece rests within 4 points of a text box. Resting means neither the piece nor the text moved in the 150 ms before, or the last frame, so a glow, ring or pop that plays in place on a text counts however briefly it shows. A piece passing a text in flight is a warning.',
+      'Text against text: a measured pair that overlaps by more than 0.5 pt in both axes reports text-overlap at rest or text-overlap-in-flight for a moving pass. It reports both node names, strings, boxes and the sampled time. Intentional pairs can use allowOverlap.',
+      'Read textClear.textOverlap: measuredNodes counts text nodes measured at least once; unmeasured names nodes whose visible text fell back to declared boxes at any sample. Text pairs need two measured ink boxes. Check with the actual fonts, viewport and commands, then render the reported times as PNG.',
       'Pieces are judged by their box (a blur adds its feather, a stroke half its width, a path its control points), and a circle by its edge.',
       'A shape whose box holds the whole text box is its background and is not judged. A landing\'s target is exempt from 100 ms before the landing to 400 ms after, so the piece arriving and the target\'s reaction (a pop, a glow, a ring) need no entry. Name any other pair that belongs together in allowOverlap with a reason.',
       'A text is judged by its ink: the glyphs Skia lays out with the asset\'s fonts (embedded, or host slots with --font). A text it cannot lay out (a platform font, fonts: []) is judged by its declared box: the node\'s width, 1.2 times its font size per line. textClear.textBoxes in the reply counts which.',
@@ -333,7 +450,9 @@ const topics = {
   },
   row: {
     drawing: [
-      'Put an icon and its text in a row and skac places them: give a group row: { gap, align?, direction?, plate? } and its children (texts, images, ellipses, round rects) need no hand coordinates.',
+      'Put an icon and its text in a row and skac places them: give a group row: { gap, align?, direction?, wrap?, plate? } and its children (texts, images, ellipses, round rects) need no hand coordinates.',
+      'Wrap a group of separate children with row.wrap: { width, lineGap, maxLines? }. The wrap width is the maximum ink width in artboard points. Logical start is on the right for wrapped RTL rows; the first logical child remains first. The first line sits on the group y, then later lines stack down. Limit: 64 children (8 without wrap).',
+      'Wrap does not split a child, or shape words as one paragraph. maxLines is a check budget: check reports measured worst-case line count and timestamp in rowWrap, but nothing gets clipped to meet it. An oversize child gets a line to itself; size or page that content explicitly. To reveal timed word slots without shifting the layout, leave each word in its slot and animate its opacity instead of clearing its string. Use a single text paragraph with wordMark for context-sensitive shaping and a highlight.',
       'Each child sits gap points after the one before, measured ink to ink (an image by the drawn part of its alpha, a text by its glyphs), so the gap never changes with the value. Right to left (direction: "rtl") the first child sits on the right.',
       'Every child\'s optical centre is on the group\'s y: a text\'s by its optical band (the x-height plus the share of its letters and digits that are capitals or digits of the step to the cap height, so "+3" by its cap height, "correct" by its x-height and "5 of 5 correct" mostly by its x-height; the ink for scripts with no case), an image\'s or shape\'s by its ink. align puts the row\'s ink start, centre or end on the group\'s x.',
       'plate: { padding: [across, down], fill, radius?, stroke?, widest } draws behind the row, sized from the ink plus the padding; radius defaults to a full pill. widest is a sample of the longest value ("+888"), required when the row holds a bound text: the plate is sized for it, so "+3" and "+12" sit centred in one plate that never resizes. A bound text is also centred on the sample\'s band, so a word in a script with no case holds its height as the value changes. skac/text-in-plate judges the plate like any other, with the row\'s shapes counted as content.',
@@ -345,6 +464,19 @@ const topics = {
       { kind: 'text', text: { value: 'count' }, x: 0, y: 0, width: 80, fontSize: 20, fill: '#1D2B2A', fontFeatures: [{ name: 'tnum', value: 1 }] },
     ] },
     commands: ['skac asset check counter.motion.json --commands=\'count="+12"@0\'', 'skac asset frame counter.motion.json --trace=0 --size=720x480 --out=counter.png'],
+  },
+  repeat: {
+    drawing: [
+      'Repeat one ellipse or roundRect in a group. Bind repeat.count.value to a numeric machine value; copy i uses x = (i % columns) * stepX and y = floor(i / columns) * stepY in local units. Use negative stepX for a grid filled from the right.',
+      'A count is truncated to a whole number and clamped to 0..max. The artboard may reserve at most 8192 repeats across all groups. This is a format ceiling, not a mobile frame-rate guarantee. A repeat cannot be combined with row or points. There are no per-copy state, IDs or arbitrary index expressions. Use separate authored groups for differently shaped branches or interactive rows.',
+      'For a small dust accent, add drift: { x: <amplitude/channel>, y: <amplitude/channel>, seed?: <integer> } and animate the amplitudes. Up to 64 copies get repeatable per-index offsets in [-amplitude, amplitude]. This is a stable spread field, not a spawning particle engine with individual lifetimes.',
+      'Replay zero, a partial row, and max from the packed asset using --commands. Check PNG frames at those times. Diagnostics sample individual copies at counts of 64 or fewer; larger grids use a combined box, not individual collision checks. Profile dense grids on the target phone.',
+    ],
+    machineValues: { count: { type: 'number', default: 0 } },
+    group: { kind: 'group', x: 12, y: 12, repeat: { count: { value: 'count' }, max: 30, columns: 6, stepX: 12, stepY: 12 },
+      children: [{ kind: 'ellipse', x: 0, y: 0, width: 6, height: 6, fill: '#D2B064' }] },
+    commands: ['skac asset check grid.motion.json --commands="count=7@0.1 count=30@0.5"',
+      'skac asset frame grid.skmotion --trace=150 --commands="count=7@0.1" --out=grid.png'],
   },
   plates: {
     drawing: [
@@ -412,5 +544,18 @@ const topics = {
 };
 
 export function assetGuide(topic = 'workflow') {
-  return Object.hasOwn(topics, topic) ? { ok: true, topic, ...topics[topic] } : null;
+  return Object.hasOwn(topics, topic)
+    ? { ok: true, topic, ...topics[topic], ...(topic === 'workflow' && { topics: Object.keys(topics) }) }
+    : null;
+}
+
+export function searchAssetGuides(query) {
+  const words = query.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const matches = (text) => words.every((word) => text.includes(word));
+  const ranked = words.length === 0 ? [] : Object.entries(topics).flatMap(([topic, guide]) => {
+    const terms = [topic, guide.summary, ...(guide.searchTerms ?? [])].join(' ').toLowerCase();
+    const rank = matches(terms) ? 2 : matches(JSON.stringify(guide).toLowerCase()) ? 1 : 0;
+    return rank ? [{ rank, topic, ...(guide.summary && { summary: guide.summary }), command: `skac asset guide ${topic}` }] : [];
+  }).sort((a, b) => b.rank - a.rank);
+  return { ok: true, query, hits: ranked.slice(0, 12).map(({ rank: _rank, ...hit }) => hit), total: ranked.length };
 }

@@ -11,6 +11,7 @@ Read any topic below with `skac docs <topic>`. The topic is the file name withou
 [workflow.md](workflow.md) is `docs workflow`. `docs` on its own returns this index, and
 `docs --search <text>` lists each line, in every topic, that mentions the text.
 Topics a project adds through the `docs` list in `skia-motion.json` appear too.
+For Canvas ports, see [Canvas to Skac](motion/canvas-to-skac.md). For reusable 2D effects, see the [shared authoring kit](motion/shared-kit.md). For narrated lessons and captioned videos, see [explainer verification](motion/explainer-verification.md) or run `skac asset guide explainer`.
 
 For runtime changes and agent setup, see [upgrade.md](upgrade.md) or run `skac docs upgrade`.
 

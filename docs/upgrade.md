@@ -1,5 +1,17 @@
 # Upgrade Skia Motion without guessing
 
+## Unreleased: automatic compact packing
+
+Upgrade the CLI and app runtime together before shipping new default packs. When
+tracks save at least 256 bytes, or ordinary binary would exceed the pack limit,
+the CLI's default uses the compact container. Content is unchanged, but the
+published 4.0.0 runtime cannot decode this container. Existing packs remain
+readable. Look for `skmo-v1-compact-tracks` in the runtime's published
+`skacRuntime.assetContainers` before shipping compact packs. To ship to existing consumers, choose `--format=binary` or
+`--format=json` explicitly until the new reader is installed.
+
+
+
 The CLI, installed app runtime, compiled native app, and asset format are
 different version surfaces. Inspect the actual installation before choosing a
 migration. Do not infer it from GitHub main, a skill, a browser preview, or the
