@@ -34,6 +34,17 @@ const canvasPort = {
 };
 
 const topics = {
+  cadence: {
+    summary: 'Diagnose fast-moving geometry that stutters at an authored playback rate.',
+    searchTerms: ['judder', 'stutter', 'frame pacing', 'rain', 'particles', 'translation', '30 fps'],
+    docs: 'skac docs motion/checks',
+    commands: ['skac asset audit scene.skmotion --fps=30', 'skac asset build scene.motion.json'],
+    limits: [
+      'The report estimates translation continuity, not presented frame timing or appearance.',
+      'Inspect flagged timestamps before changing the asset. Possible wraps and cuts may be intentional.',
+      'Measure on-device frame pacing separately, even if the CLI finds no cadence candidates.',
+    ],
+  },
   'shared-kit': {
     summary: 'Reuse pure-code 2D effects across independent scenes, like an animation kit.',
     searchTerms: ['master file', 'child scenes', 'asset library', 'templates', 'rain', 'lightning', 'glow', 'shared geometry', 'storage', 'Canvas'],

@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameS
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { parseCommands } from './args.js';
 import { verifyRigContract } from './asset-rig-contract.js';
-import { auditMotion } from './asset-motion-audit.js';
+import { auditCadence, auditMotion, cadenceTimes } from './asset-motion-audit.js';
 import { assetGuide, searchAssetGuides } from './asset-guide.js';
 import { previewHTML, readPreviewAudioTimeline } from './asset-preview.js';
 import { renderAssetVideo, videoTiming } from './asset-video.js';
@@ -41,7 +41,7 @@ const USAGE = [
   'skac asset cost <file> [--trace=0:3000:16] [--commands=cue@0] [--size=360x640] [--font=slot=font.ttf] (frame time and Skia objects per frame, drawn by the app\'s own draw code)',
   'skac asset frame <file> --trace=250 [--font=slot=font.ttf] [--size=1200x240] [--out=<frame.svg|frame.png>] [--background=#FFFFFF]',
   'skac asset build <source.motion.json> [--out=<new-directory>] [--artboard=<name>] [--commands=cue@0.1] [--trace=0,200,500] [--rig-contract=<file.json>] [--require-text-layout] [--strict]',
-  'skac asset audit <file> [--clip=<name>] [--trace=0:1000:8] [--commands=cue@0.1] [--channel=angle] [--max-step=12] [--max-hold=100] [--strict]',
+  'skac asset audit <file> [--fps=30] [--clip=<name>] [--trace=0:1000:8] [--commands=cue@0.1] [--channel=angle] [--max-step=12] [--max-hold=100] [--strict]',
   'skac asset storyboard <file> [--clip=<name>] [--trace=0:600:100] [--commands=cue@0.1] [--size=320x180] [--columns=3] [--out=<sheet.png>] [--force]',
   'skac asset video <file.skmotion> [--duration-ms=2000] [--fps=30] [--size=720x960] [--audio=<embedded-name> | --audio-file=<local-audio> | --audio-timeline=<cues.json>] [--clip=<name> | --commands=cue@0.1] [--out=<video.mp4>] [--force]',
   'skac asset preview <file.skmotion> [--duration-ms=47000] [--artboard=<name>] [--font=slot=font.ttf] [--size=1200x240] [--audio-timeline=<cues.json>] [--out=<preview.html>] [--force]',
@@ -410,6 +410,19 @@ function sampleClip(asset, clip, flags, times) {
   }));
 }
 
+function cadenceAuditFor(asset, flags, startMs, endMs, rate, selected) {
+  const intervals = cadenceTimes(startMs, endMs, rate);
+  const stamps = [...new Set(intervals.flat())];
+  const samples = stamps.length ? (selected ? sampleClip(asset, selected, flags, stamps)
+    : trace(asset, { ...flags, trace: stamps.join(',') })) : [];
+  const byTime = new Map(samples.map(row => [row.t_ms, row]));
+  return {
+    ...auditCadence(asset.artboard.nodes, intervals.map(([a,b]) => [byTime.get(a),byTime.get(b)]), rate),
+    mode: selected ? 'clip' : 'machine',
+    note: 'Advisory translation continuity at sampled authored frames. Not device pacing, loop-wrap validation, or a quality certificate.',
+  };
+}
+
 function writeOutput(path, content, force) {
   try {
     mkdirSync(dirname(path), { recursive: true });
@@ -734,7 +747,7 @@ async function buildAsset(input, path, flags, cwd) {
     const rigContacts = buildClipAttachments(board, flags, path);
     phase = 'audit';
     // Use the dense diagnostic cadence unless explicitly auditing a scripted replay.
-    const audit = await assetAction('audit', input, path, { ...flags, trace: undefined }, cwd, snapshot);
+    const audit = await assetAction('audit', input, path, { ...flags, trace: undefined, fps: flags.fps ?? '30' }, cwd, snapshot);
     phase = 'pack';
     mkdirSync(dirname(destination), { recursive: true });
     stage = mkdtempSync(join(dirname(destination), '.skac-build-'));
@@ -780,7 +793,7 @@ async function buildAsset(input, path, flags, cwd) {
       ...(paint.selectedArtboard && { artboard: paint.selectedArtboard }),
       checks: { warnings: check.warnings?.length ?? 0, budgetFindings: audit.findings.length, rigContacts, visualReview: 'not automatically scored' },
       ...(rig && { rig }), ...(textLayout && { textLayout }), ...(check.chain && { causalChain: check.chain }),
-      timing: { suspects: audit.suspects.map(({ inspectArgv, ...finding }) => finding) },
+      timing: { suspects: audit.suspects.map(({ inspectArgv, ...finding }) => finding), ...(audit.cadence && { cadence: audit.cadence }) },
       artifacts: {
         pack: { name: 'asset.skmotion', bytes: pack.bytes, sha256: sha256(packed), ...(pack.requiresCompactReader && { format: pack.format, trackSavingsBytes: pack.trackSavingsBytes, requiresCompactReader: true }) },
         storyboard: { name: 'storyboard.png', sha256: sha256(sheet), frames: paint.tiles.length },
@@ -996,20 +1009,25 @@ function assetAction(action, input, path, flags, cwd, { file, source, binary, bo
     }));
   }
   if (action === 'audit') {
+    const rate = flags.fps === undefined ? undefined : Number(flags.fps);
+    if (rate !== undefined && (!Number.isInteger(rate) || rate < 1 || rate > 60)) fail('invalid --fps', 'use an integer from 1 to 60');
     // A default agent audit must inspect authored motion, not accidentally trace their idle entry state.
     const animated = flags.clip === undefined && !flags.commands
       ? Object.entries(asset.clips).filter(([, clip]) => clip.ms > 0 && Object.keys(clip.tracks).length > 0)
       : [];
     if (animated.length) {
       const reports = animated.slice(0, 32).map(([clip]) =>
-        assetAction(action, input, path, { ...flags, clip, strict: false }, cwd, { file, source, binary, boards, aimed }));
+        assetAction(action, input, path, { ...flags, clip, strict: false, fps: undefined, _wideCadenceAudit: rate !== undefined }, cwd, { file, source, binary, boards, aimed }));
       const findings = reports.flatMap((r) => r.findings.map((item) => ({ clip: r.clip, ...item })));
       const suspects = reports.flatMap((r) => r.suspects.map((item) => ({ clip: r.clip, ...item })))
         .sort((a, b) => b.priority - a.priority).slice(0, 16);
+      const span = flags.trace ? traceTimes(flags.trace) : [0, Math.min(60000, Math.max(...animated.map(([,clip]) => clip.ms)))];
+      const cadence = rate !== undefined ? cadenceAuditFor(asset, flags, span[0], span.at(-1), rate) : undefined;
       const result = { ok: true, mode: 'clip-scan', name: asset.name, source: path, ...bundleInfo,
         scannedClips: reports.length, omittedClips: animated.slice(32).map(([name]) => name),
         clips: reports.map(({ clip, samples, movingChannels, suspectCount }) => ({ clip, samples, movingChannels, suspectCount })),
-        findings, suspects, note: 'Default audit scans named clips. Pass --commands to audit a machine replay, including interruptions.' };
+        findings, suspects, ...(cadence && { cadence }),
+        note: 'Default audit scans named clips. Cadence uses the combined entry playback. Pass --commands to audit a machine replay, including interruptions.' };
       if (flags.strict && findings.length) {
         const { ok: _ok, ...evidence } = result;
         fail('asset motion exceeds the selected budget', 'inspect the reported timestamps or adjust the budget if the motion is intentional', evidence);
@@ -1031,8 +1049,9 @@ function assetAction(action, input, path, flags, cwd, { file, source, binary, bo
       : trace(asset, { ...flags, trace: spec });
     const names = [...new Set(flags.channel ?? (selected ? Object.keys(asset.clips[flags.clip].tracks) : Object.keys(asset.channels)))];
     if (!names.length && flags.channel === undefined) return { ok: true, name: asset.name, mode: 'static', findings: [], suspects: [] };
-    if (!names.length || names.length > 512 || names.some((name) => !Object.hasOwn(asset.channels, name))) {
-      fail('audit needs 1 to 512 declared channels', 'use --channel=<name> for each channel to inspect, or list channels with asset check');
+    const channelBudget = flags._wideCadenceAudit || (rate !== undefined && flags.channel === undefined) ? 1024 : 512;
+    if (!names.length || names.length > channelBudget || names.some((name) => !Object.hasOwn(asset.channels, name))) {
+      fail(`audit needs 1 to ${channelBudget} declared channels`, 'use --channel=<name> for each channel to inspect, or list channels with asset check');
     }
     const budget = (key) => {
       if (flags[key] === undefined) return undefined;
@@ -1042,6 +1061,7 @@ function assetAction(action, input, path, flags, cwd, { file, source, binary, bo
     };
     const thresholds = { maxStep: budget('max-step'), maxHold: budget('max-hold'), epsilon: budget('epsilon') ?? 0.0001 };
     const result = auditMotion(rows, names, thresholds);
+    const cadence = rate !== undefined ? cadenceAuditFor(asset, flags, times[0], times.at(-1), rate, selected) : undefined;
     const outArgs = [...(flags.clip ? [`--clip=${flags.clip}`] : []),
       ...(flags.commands ? [`--commands=${flags.commands}`] : []),
       ...(flags.size ? [`--size=${flags.size}`] : []), ...(flags.artboard ? [`--artboard=${flags.artboard}`] : []),
@@ -1056,7 +1076,7 @@ function assetAction(action, input, path, flags, cwd, { file, source, binary, bo
     });
     const compact = flags.channel === undefined;
     const report = { ok: true, name: asset.name, source: path, ...(selected && { clip: flags.clip }), ...bundleInfo,
-      trace: spec, samples: rows.length, thresholds, ...result,
+      trace: spec, samples: rows.length, thresholds, ...result, ...(cadence && { cadence }),
       channels: compact ? result.channels.slice(0, 12) : result.channels, suspects,
       note: 'Authored channel samples, not device frame timing. Auto suspects are advisory. Holds before the first change or after the last change are ignored.' };
     if (flags.strict && report.findings.length) {

@@ -103,3 +103,37 @@ test('asset build detects a joint separating in a clip never played by the idle 
   assert.equal(receipt.checks.rigContacts.clips, 2);
   assert.equal(receipt.checks.rigContacts.maxGap, 0);
 });
+
+test('cadence audit is geometry based, finds inherited motion and ignores a hidden layer', async () => {
+  const cwd = tmp('asset-cadence-');
+  const path = join(cwd, 'cadence.motion.json');
+  writeFileSync(path, JSON.stringify({
+    schema: 'skac.asset/1', name: 'Cadence',
+    artboard: { width: 250, height: 100, nodes: [
+      { kind:'group', x:'travel', y:30, children:[
+        { kind:'ellipse', x:0, y:0, width:8, height:8, fill:'#FFFFFF' },
+        { kind:'roundRect', x:0, y:20, width:50, height:6, radius:2, fill:'#FFFFFF' },
+        { kind:'ellipse', x:0, y:40, width:5, height:5, fill:'#FFFFFF', opacity:0 },
+        { kind:'path', commands:[['M',0,55],['L',6,55],['M',20,55],['L',26,55]], stroke:{color:'#FFFFFF', width:2} },
+      ] },
+    ] },
+    channels: { travel:0 }, clips: { glide:{ms:400,tracks:{travel:[[0,0],[400,120]]}} },
+    machine: { schema:'skac.machine/1', values:{}, layers:[{name:'main',entry:'go',states:{go:{clip:'glide',loop:'once'}}}] },
+  }));
+  const run = (...argv) => execute(['asset',...argv],cwd);
+  const packed = (await run('pack',path,'--format=binary')).file;
+  const at30 = run('audit',packed,'--fps=30');
+  assert.equal(at30.cadence.mode,'machine');
+  assert.equal(at30.cadence.sampledPairs,12);
+  assert.equal(at30.cadence.candidateCount,2);
+  assert.deepEqual(at30.cadence.suspects.map(({kind,step})=>[kind,step]),[['ellipse',10],['streak',10]]);
+  assert.equal(run('audit',packed,'--fps=45').cadence.candidateCount,0);
+  const exact = run('audit',packed,'--clip=glide','--fps=30','--trace=100,200,300');
+  assert.equal(exact.cadence.sampledPairs,6);
+  assert.equal(exact.cadence.suspects[0].step,10);
+  assert.throws(()=>run('audit',packed,'--fps=0'), /invalid --fps/);
+  const build = await run('build',path,'--size=250x100','--out=verified-cadence');
+  const receipt = JSON.parse(readFileSync(build.receipt,'utf8'));
+  assert.equal(receipt.timing.cadence.candidateCount,2);
+  assert.equal(receipt.checks.visualReview,'not automatically scored');
+});

@@ -97,3 +97,9 @@ Smoothness does not show on stills. Play the whole render once at real speed, an
 | compare's pixel facts (section 1) | the mp4, luma per frame | format, blank frames, jerk, peak, longest still run | a whole-frame mean: a small move on a small character can read still, so look at the frames before trusting `longest_still_s` | reported, not a rule |
 
 No check judges beauty. A look at the end still is still required.
+
+### Check fast translation at a target frame rate
+
+Run `skac asset audit scene.skmotion --fps=30` and look at `cadence.suspects`. The `asset build` receipt includes this check at 30 fps by default; pass `--fps` to use another target rate. This compares displacement between actual 30 fps sample times with the moving shape's size along its direction of motion. It checks translating fixed-size primitives and images, and straight stroked segments in translating groups. It does not rely on object names. It ignores branches it cannot measure, such as rotated groups, repeats, deforming meshes and shaped text. Clipping and occlusion are not resolved.
+
+Use `--trace=20000,32000` to focus on a passage; the first and last timestamps set the scan window. By default the cadence check samples the combined entry playback; pass `--clip` for a single clip or `--commands` for an interaction replay. Long scans use up to 240 adjacent frame pairs spread across the requested window. Large isolated steps may be intentional cuts or periodic wrapping. Check the reported moments visually before changing the art. The findings are advisory and never rewrite assets or flag device frame misses: verify those on a real player.
