@@ -720,10 +720,14 @@ function drawStroke(
   'worklet';
   const width = Math.min(4096, read(stroke.width, channels));
   if (!(width > 0)) return;
+  // Skia takes float32 trim endpoints. Match its range before choosing
+  // the full-path fast path; CanvasKit rejects a full-span trim effect.
   const start = Math.max(0, Math.min(1, read(stroke.trim?.start, channels)));
   const end = Math.max(0, Math.min(1, read(stroke.trim?.end, channels, 1)));
-  if (end <= start) return;
-  const trimmed = start === 0 && end === 1 ? path : Skia.Path.Trim(path, start, end, false);
+  const scalarStart = Math.fround(start);
+  const scalarEnd = Math.fround(end);
+  if (!Number.isFinite(scalarStart) || !Number.isFinite(scalarEnd) || scalarEnd <= scalarStart) return;
+  const trimmed = scalarStart === 0 && scalarEnd === 1 ? path : Skia.Path.Trim(path, start, end, false);
   if (!trimmed) return;
   const record = paintRecord(key === undefined ? undefined : `stroke|${key}`);
   const paint = record.paint;
