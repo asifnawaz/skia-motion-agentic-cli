@@ -1,0 +1,386 @@
+diff --git a/skills/skia-motion-agentic-cli/SKILL.md b/skills/skia-motion-agentic-cli/SKILL.md
+index 52cad889d99358ae82ec6fc650460a69f217c7d7..e74ffe7b909e23204bfc81ca5c551afee0272c60 100644
+--- a/skills/skia-motion-agentic-cli/SKILL.md
++++ b/skills/skia-motion-agentic-cli/SKILL.md
+@@ -15,7 +15,7 @@ For app motion, start with an editable `.motion.json` scene, ship a packed `.skm
+ 4. Load the same file in React Native or an Expo development build with `skia-motion-runtime` and `react-native-skia` 3. Pass UTF-8 text or the result of `loadMotionAsset` to `MotionPlayer`. For Expo, add `skmotion` to Metro's `resolver.assetExts` and use `useExpoMotionAsset(require('./scene.skmotion'))` from `skia-motion-runtime/expo`. Pass the ready result's `asset` to the player. Keep app state and user actions in the host. Smoke-test on a device when native visuals or frame timing matter.
+ 5. Run `skac asset guide images` for embedded art and image slots. Run `skac asset guide playback` for shared-value controls and clips inside an existing Canvas. For bundles, pass `--artboard` when checking or previewing a named board.
+ 
+-6. When upgrading an app with existing packed files, check each file before re-authoring it. Read `skac asset guide migrate` when `skac asset guide` lists it. Replay the same inputs with both versions and inspect the warnings and sampled poses.
++6. When upgrading an app with existing packed files, check each file before re-authoring it. Read `skac asset guide migrate` when `skac asset guide` lists it. If `skac asset` lists `replay`, save repeatable inputs and expectations with `skac asset guide replay`. Compare the exact packed file with a local older CLI using `--baseline-cli`. Inspect the warnings and verify the resulting poses in the native app.
+ 
+ ## Custom Skia drawings and video
+ 
+diff --git a/src/asset-guide.js b/src/asset-guide.js
+index 5cb875998d22b46d0c08bbc4ac016260a29801e7..0abcbd64ea0886a7d14ed9fe8209b07a1924fe80 100644
+--- a/src/asset-guide.js
++++ b/src/asset-guide.js
+@@ -10,13 +10,14 @@ const topics = {
+       'Run asset preview against the packed file to test inputs and viewport sizes offline in a browser.',
+     ],
+     examples: ['skac asset sample versus-hud', 'skac asset sample game-hud', 'skac asset sample sprout'],
+-    topics: ['format', 'hud', 'character', 'lighting', 'feathering', 'images', 'mesh', 'masking', 'attachments', 'layout', 'playback', 'migrate'],
++    topics: ['format', 'hud', 'character', 'lighting', 'feathering', 'images', 'mesh', 'masking', 'attachments', 'layout', 'playback', 'migrate', 'replay'],
+   },
+   migrate: {
+     steps: [
+       'Keep the current packed asset and record the CLI and runtime versions before updating a React Native or Expo app.',
+       'Run asset check on the existing packed file. Read warnings even when ok is true. Check each artboard in a bundle with --artboard.',
+       'Replay the same commands and millisecond samples with both CLI versions. Include the first, middle, and last frame of each affected transition. Open both previews and test the exact file with the new native runtime.',
++      'Use asset replay with a saved scenario and --baseline-cli to report the first differing sample. See asset guide replay for the JSON format.',
+       'A sparse blend falls back to the current lower layer or authored channel default for each missing channel. Key both clips explicitly for a different resting pose, or use a zero-duration transition for an intentional cut.',
+       'Replace a font with a valid TTF or OTF if asset check reports a font header error. Repack edited sources to a fresh output and compare before replacing the app asset.',
+       'If only the packed file is available, copy its JSON to a .motion.json file before editing. Assets discarded by the original pack are unavailable in that copy.',
+@@ -33,6 +34,25 @@ const topics = {
+       'Give agents a check, trace or native replay that demonstrates the change. Include a sample asset that reproduces the old behavior.',
+     ],
+   },
++  replay: {
++    commands: [
++      'skac asset replay game-hud.skmotion --scenario=game-hud.replay.json',
++      'skac asset replay game-hud.skmotion --scenario=game-hud.replay.json --baseline-cli=./baseline/node_modules/skia-motion-agentic-cli/bin/skac.js',
++    ],
++    scenario: {
++      version: 1,
++      cases: [{
++        name: 'phone reload', trace: '0,250,520,1400', commands: 'health=0.2@0.1 reload@0.25',
++        size: '360x640', reduced: false, expect: [{ t_ms: 520, values: { health: 0.2 } }],
++      }],
++    },
++    rules: [
++      'Each case needs a name and trace times in milliseconds. Optionally set artboard, size, reduced and inline commands. Command times are in seconds.',
++      'Expectations can specify states, values, channels, awake layers, markers or named points at sampled times. Object keys can be a subset. Arrays must have the expected length and order.',
++      'The optional baseline is a trusted local Skac CLI entry point. It receives the same file, options and sample times. Compare cases in file order and samples in time order. Numeric differences up to 0.000001 are accepted.',
++      'Replay tests the asset evaluator. Inspect the packed browser preview and verify native pixels, fonts and timing in a React Native or Expo app.',
++    ],
++  },
+   format: {
+     schema: 'skac.asset/1',
+     units: { artboard: 'points with origin at top left', clips: 'milliseconds', 'trace times': 'milliseconds', '--commands': 'seconds', rotation: 'degrees' },
+diff --git a/src/asset-replay.js b/src/asset-replay.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..e35734b47bf4beef7496f55e709d200f6e065497
+--- /dev/null
++++ b/src/asset-replay.js
+@@ -0,0 +1,162 @@
++import { existsSync, readFileSync, statSync } from 'node:fs';
++import { resolve } from 'node:path';
++import { CliError, fail, run } from './util.js';
++
++const SPEC_LIMIT = 128 * 1024;
++const TRACE_FIELDS = ['states', 'values', 'channels', 'awake', 'markers', 'points'];
++const CASE_OPTIONS = ['trace', 'commands', 'size', 'artboard'];
++const GUIDE = 'run skac asset guide replay for a scenario example';
++const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
++
++function invalid(message) {
++  fail(`invalid replay scenario: ${message}`, GUIDE);
++}
++
++function checkFields(value, fields, label) {
++  if (!isObject(value)) invalid(`${label} must be an object`);
++  for (const key of Object.keys(value)) {
++    if (!fields.includes(key)) invalid(`${label} has an unknown field "${key}"`);
++  }
++}
++
++function readScenario(path) {
++  let scenario;
++  try {
++    const stat = statSync(path);
++    if (!stat.isFile() || stat.size > SPEC_LIMIT) throw new Error('expected a JSON file of up to 128 KiB');
++    const bytes = readFileSync(path);
++    if (bytes.length > SPEC_LIMIT) throw new Error('expected a JSON file of up to 128 KiB');
++    scenario = JSON.parse(bytes);
++  } catch (error) {
++    invalid(`could not read ${path}: ${error.message}`);
++  }
++  checkFields(scenario, ['version', 'cases'], 'scenario');
++  if (scenario.version !== 1 || !Array.isArray(scenario.cases) || !scenario.cases.length || scenario.cases.length > 16) {
++    invalid('expected version 1 and 1 to 16 cases');
++  }
++  const names = new Set();
++  for (const [index, entry] of scenario.cases.entries()) {
++    const label = `cases[${index}]`;
++    checkFields(entry, ['name', ...CASE_OPTIONS, 'reduced', 'expect'], label);
++    if (typeof entry.name !== 'string' || !entry.name.trim() || names.has(entry.name)) invalid(`${label} needs a unique name`);
++    names.add(entry.name);
++    if (entry.trace === undefined) invalid(`${label} needs trace times`);
++    for (const key of CASE_OPTIONS) {
++      if (entry[key] !== undefined && (typeof entry[key] !== 'string' || !entry[key].trim())) invalid(`${label}.${key} must be a nonempty string`);
++    }
++    if (entry.reduced !== undefined && typeof entry.reduced !== 'boolean') invalid(`${label}.reduced must be a boolean`);
++    if (entry.expect === undefined) continue;
++    if (!Array.isArray(entry.expect)) invalid(`${label}.expect must be an array`);
++    const times = new Set();
++    for (const row of entry.expect) {
++      checkFields(row, ['t_ms', ...TRACE_FIELDS], `${label}.expect entry`);
++      if (!Number.isFinite(row.t_ms) || row.t_ms < 0 || times.has(row.t_ms) || Object.keys(row).length < 2) {
++        invalid(`${label}.expect entries need a unique t_ms and a trace field`);
++      }
++      times.add(row.t_ms);
++    }
++  }
++  return scenario.cases;
++}
++
++function difference(expected, actual, field, partial) {
++  if (expected === actual) return;
++  if (typeof expected === 'number' && typeof actual === 'number' && Math.abs(expected - actual) <= 1e-6) return;
++  if (Array.isArray(expected) && Array.isArray(actual) && expected.length === actual.length) {
++    for (const [index, value] of expected.entries()) {
++      const mismatch = difference(value, actual[index], [...field, index], partial);
++      if (mismatch) return mismatch;
++    }
++    return;
++  }
++  if (isObject(expected) && isObject(actual)) {
++    const keys = Object.keys(expected);
++    if (!partial) keys.push(...Object.keys(actual).filter((key) => !Object.hasOwn(expected, key)));
++    for (const key of keys.sort()) {
++      const left = Object.hasOwn(expected, key) ? expected[key] : undefined;
++      const right = Object.hasOwn(actual, key) ? actual[key] : undefined;
++      const mismatch = difference(left, right, [...field, key], partial);
++      if (mismatch) return mismatch;
++    }
++    return;
++  }
++  return {
++    field: field.join('.'), path: field,
++    ...(expected === undefined ? { expectedMissing: true } : { expected }),
++    ...(actual === undefined ? { actualMissing: true } : { actual }),
++  };
++}
++
++function baselineTrace(baseline, asset, options, cwd, details) {
++  const args = CASE_OPTIONS.filter((key) => options[key] !== undefined).map((key) => `--${key}=${options[key]}`);
++  if (options.reduced) args.push('--reduced');
++  const result = run(process.execPath, [baseline, 'asset', 'trace', asset, ...args], {
++    cwd, timeout: 10_000, maxBuffer: 16 * 1024 * 1024,
++  });
++  let doc;
++  try { doc = JSON.parse(result.stdout); } catch { /* A different tool may print plain text. */ }
++  if (result.code !== 0 || doc?.ok !== true || !Array.isArray(doc.trace) || !doc.trace.every((row) => isObject(row) && Number.isFinite(row.t_ms))) {
++    fail(`could not trace the asset with the baseline CLI for case "${details.case}"`,
++      'use the bin/skac.js from an installed CLI that can run asset trace on this file',
++      { ...details, reason: result.error?.message ?? doc?.error ?? `invalid trace (exit ${result.code})` });
++  }
++  return doc.trace;
++}
++
++function compareSample(expected, actual, source, details) {
++  for (const field of TRACE_FIELDS) {
++    if (source === 'expectation' && !Object.hasOwn(expected, field)) continue;
++    const mismatch = difference(expected[field], actual[field], [field], source === 'expectation');
++    if (mismatch) {
++      fail(`replay differs in case "${details.case}" at ${actual.t_ms} ms`,
++        'inspect this sample with asset trace or render it with asset frame',
++        { ...details, source, t_ms: actual.t_ms, difference: mismatch });
++    }
++  }
++}
++
++export function replayAsset({ asset, flags, cwd, sample }) {
++  if (!flags.scenario) fail('asset replay needs --scenario', GUIDE);
++  if ([...CASE_OPTIONS, 'reduced'].some((key) => flags[key] !== undefined)) {
++    fail('put replay options in the scenario file', GUIDE);
++  }
++  const scenario = resolve(cwd, flags.scenario);
++  const cases = readScenario(scenario);
++  const baseline = flags['baseline-cli'] ? resolve(cwd, flags['baseline-cli']) : undefined;
++  if (flags['baseline-cli'] === '') fail('--baseline-cli needs a path to bin/skac.js', GUIDE);
++  const results = [];
++  for (const { name, expect = [], ...options } of cases) {
++    const details = { file: asset, scenario, case: name, options, ...(baseline && { baseline }) };
++    let rows;
++    try {
++      if (options.commands && (existsSync(options.commands) || existsSync(resolve(cwd, options.commands)))) {
++        fail('replay commands must be inline', GUIDE);
++      }
++      rows = sample(options);
++    } catch (error) {
++      if (!(error instanceof CliError)) throw error;
++      fail(`could not trace case "${name}": ${error.message}`, error.hint, details);
++    }
++    const actual = new Map(rows.map((row) => [row.t_ms, row]));
++    for (const { t_ms } of expect) {
++      if (!actual.has(t_ms)) fail(`case "${name}" expects a sample at ${t_ms} ms that trace does not include`, GUIDE, details);
++    }
++    const assertions = new Map(expect.map((row) => [row.t_ms, row]));
++    const previous = baseline ? new Map(baselineTrace(baseline, asset, options, cwd, details).map((row) => [row.t_ms, row])) : undefined;
++    const times = [...new Set([...actual.keys(), ...(previous?.keys() ?? [])])].sort((a, b) => a - b);
++    for (const time of times) {
++      const row = actual.get(time);
++      if (previous) {
++        const before = previous.get(time);
++        if (!before || !row) {
++          fail(`replay sample times differ in case "${name}" at ${time} ms`, 'check the baseline asset trace output',
++            { ...details, source: 'baseline', t_ms: time, difference: difference(before?.t_ms, row?.t_ms, ['t_ms'], false) });
++        }
++        compareSample(before, row, 'baseline', details);
++      }
++      if (assertions.has(time)) compareSample(assertions.get(time), row, 'expectation', details);
++    }
++    results.push({ name, samples: actual.size, expectations: assertions.size });
++  }
++  return { ok: true, file: asset, scenario, ...(baseline && { baseline }), cases: results };
++}
+diff --git a/src/asset.js b/src/asset.js
+index 17310c44d3c20c3c883662cd89fcd709fa412ac1..1b71408a4f192c068577be0936c485eda9ac1640 100644
+--- a/src/asset.js
++++ b/src/asset.js
+@@ -6,6 +6,7 @@ import { buildSync } from 'esbuild';
+ import { parseCommands } from './args.js';
+ import { assetGuide } from './asset-guide.js';
+ import { previewHTML } from './asset-preview.js';
++import { replayAsset } from './asset-replay.js';
+ import { applyDefaultFont } from './default-font.js';
+ import { PACKAGE_ROOT } from './docs.js';
+ import { fail } from './util.js';
+@@ -17,12 +18,13 @@ const SAMPLES = {
+ };
+ 
+ const USAGE = [
+-  'skac asset guide [workflow|format|hud|character|lighting|feathering|images|mesh|masking|attachments|layout|playback|migrate]',
++  'skac asset guide [workflow|format|hud|character|lighting|feathering|images|mesh|masking|attachments|layout|playback|migrate|replay]',
+   'skac asset sample [game-hud|sprout|versus-hud] [output.json]',
+   'skac asset image <file.png|file.webp> [--size=<maxWidth>x<maxHeight>]',
+   'skac asset resource <font.ttf|font.otf|cue.wav|cue.mp3|cue.m4a|cue.aac>',
+   'skac asset check <file> [--size=360x640] [--trace=0:2400:16] [--commands=cue@0]',
+   'skac asset trace <file> --trace=0,250,800 --commands "health=0.2@0.1 reload@0.25"',
++  'skac asset replay <file> --scenario=<scenario.json> [--baseline-cli=<path/to/bin/skac.js>]',
+   'skac asset frame <file> --trace=250 [--size=1200x240] [--out=<frame.svg>]',
+   'skac asset preview <file.skmotion> [--artboard=<name>] [--size=1200x240] [--out=<preview.html>] [--force]',
+   'skac asset types <file> [--artboard=<name>] [--out=<bindings.d.ts>] [--force|--check]',
+@@ -243,11 +245,23 @@ export function assetCommand(args, flags, cwd) {
+   }
+   if (action === 'image' && input && !output) return embedImage(resolve(cwd, input), flags.size);
+   if (action === 'resource' && input && !output) return embedResource(resolve(cwd, input));
+-  if (!['check', 'trace', 'frame', 'pack', 'types', 'preview'].includes(action) || !input || output) {
++  if (!['check', 'trace', 'replay', 'frame', 'pack', 'types', 'preview'].includes(action) || !input || output) {
+     fail('invalid asset command', 'run skac asset for the command list');
+   }
+   const path = resolve(cwd, input);
+   const { file, source } = readAsset(path, action === 'pack' || action === 'check');
++  if (action === 'replay') return replayAsset({
++    asset: path, flags, cwd,
++    sample: (options) => {
++      let selected;
++      try {
++        selected = assetRuntime().selectArtboard(file, options.artboard);
++      } catch (error) {
++        fail(error.message, 'list artboards with skac asset check <file>');
++      }
++      return trace(selected, options);
++    },
++  });
+   const isBundle = file.schema === 'skac.bundle/1';
+   const asset = assetRuntime().selectArtboard(file, flags.artboard);
+   const bundleInfo = isBundle ? {
+diff --git a/src/cli.js b/src/cli.js
+index 11edf4c40d4cb72733a32de0f8868ac418e190fe..51079239fa0a5a7e794787f71e444d73a3d18578 100644
+--- a/src/cli.js
++++ b/src/cli.js
+@@ -24,7 +24,7 @@ import { CliError, errorDoc, fail, toJson } from './util.js';
+ const SPEC = {
+   bool: ['verify', 'screenshot', 'render', 'sheet', 'force', 'help', 'stats', 'story', 'check', 'fix', 'version', 'draw', 'machine', 'reduced'],
+   str: ['probe', 'probe-box', 'at','advance', 'commands', 'out', 'scale', 'size', 'fps', 'frames', 'event', 'expect', 'baseline',
+-    'search', 'as', 'trace', 'artboard', 'export', 'entry', 'root', 'out-dir', 'gl'],
++    'search', 'as', 'trace', 'artboard', 'scenario', 'baseline-cli', 'export', 'entry', 'root', 'out-dir', 'gl'],
+   list: ['docs-dir'],
+ };
+ 
+@@ -51,7 +51,7 @@ export const execute = (argv, cwd = process.cwd()) => {
+       ok: true, name: 'skac', version: version(),
+       commands: ['--version', 'doctor', 'docs [topic [section]] [--search text]', 'create [dir]', 'add <Name> [--draw]', 'samples [name] [dir]', 'schema [Name]',
+         'inspect [Name]', 'compare <mp4...>', 'lint [files...] [--fix]', 'update [--force] [--check]',
+-        'asset guide | sample | image | resource | check | trace | frame | preview | types | pack',
++        'asset guide | sample | image | resource | check | trace | replay | frame | preview | types | pack',
+         '<Name> --stats | --story | --check  (blind mode: no image; the first --check of a scene answers draft: improve the two weakest beats it names)',
+         '<Name> --probe=x,y[;x,y] --at=t  (colour at points in pt, AARRGGBB, as rive)',
+         '<Name> --probe-box=x,y,w,h --at=t  (the box\'s top 8 colours by pixel count, with share and bbox in pt)',
+diff --git a/test/unit/asset-replay.test.js b/test/unit/asset-replay.test.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..4413985d56e78b2f07c035041ec2189292da1d2b
+--- /dev/null
++++ b/test/unit/asset-replay.test.js
+@@ -0,0 +1,79 @@
++import assert from 'node:assert/strict';
++import { readFileSync } from 'node:fs';
++import { join } from 'node:path';
++import { fileURLToPath } from 'node:url';
++import test from 'node:test';
++import { execute } from '../../src/cli.js';
++import { run } from '../../src/util.js';
++import { tmp, write } from './helpers.js';
++
++const cli = fileURLToPath(new URL('../../bin/skac.js', import.meta.url));
++
++function fixture() {
++  const cwd = tmp('motion-replay-');
++  const asset = (...args) => execute(['asset', ...args], cwd);
++  const { file: source } = asset('sample', 'sprout');
++  const { file } = asset('pack', source);
++  const scenario = (cases) => write(join(cwd, 'replay.json'), JSON.stringify({ version: 1, cases }));
++  const args = (target = file) => ['asset', 'replay', target, '--scenario=replay.json'];
++  return { cwd, source, file, asset, scenario, args };
++}
++
++test('replay selects bundled artboards, reduced motion and viewport size for both CLIs', () => {
++  const { cwd, source, asset, scenario, args } = fixture();
++  const full = JSON.parse(readFileSync(source, 'utf8'));
++  const compact = structuredClone(full);
++  compact.channels.replayChannel = 12;
++  compact.artboard.nodes.push({ kind: 'group', points: { pin: { x: 3, y: 5 } }, children: [] });
++  const bundle = join(cwd, 'bundle.motion.json');
++  write(bundle, JSON.stringify({
++    schema: 'skac.bundle/1', name: 'ReplayBundle', defaultArtboard: 'full', artboards: { full, compact },
++  }));
++  const { file } = asset('pack', bundle);
++  scenario([
++    { name: 'normal', trace: '0,100,600,1300', commands: 'correct@0.1 incorrect@0.2 correct@0.3' },
++    {
++      name: 'compact with reduced motion', artboard: 'compact', size: '390x844', reduced: true,
++      trace: '0,220,520,805,1400', commands: 'correct@0.1 incorrect@0.2 correct@0.25 correct@0.3 light=1@0.35',
++      expect: [{ t_ms: 520, channels: { bodyY: 223, replayChannel: 12 }, points: { pin: { x: 3 } } }, { t_ms: 1400, awake: [] }],
++    },
++  ]);
++  const result = execute([...args(file), `--baseline-cli=${cli}`], cwd);
++  assert.deepEqual(result.cases, [
++    { name: 'normal', samples: 4, expectations: 0 },
++    { name: 'compact with reduced motion', samples: 5, expectations: 2 },
++  ]);
++});
++
++test('replay returns the earliest mismatch even when trace times are listed out of order', () => {
++  const { cwd, file, asset, scenario, args } = fixture();
++  scenario([{ name: 'interrupt', trace: '600,200,0', commands: 'correct@0.1' }]);
++  const baselineRows = asset('trace', file, '--trace=600,200,0', '--commands=correct@0.1').trace;
++  baselineRows[0].channels.bodyY = 987;
++  baselineRows[1].channels.bodyY = 654;
++  write(join(cwd, 'older-cli.cjs'), `console.log(${JSON.stringify(JSON.stringify({ ok: true, trace: baselineRows }))})`);
++  const result = run(process.execPath, [cli, ...args(), '--baseline-cli=older-cli.cjs'], { cwd });
++  assert.equal(result.code, 1);
++  const report = JSON.parse(result.stdout);
++  assert.equal(report.case, 'interrupt');
++  assert.equal(report.t_ms, 200);
++  assert.equal(report.source, 'baseline');
++  assert.equal(report.difference.field, 'channels.bodyY');
++  assert.equal(report.difference.expected, 654);
++  assert.equal(report.options.commands, 'correct@0.1');
++});
++
++test('replay checks assertions and rejects malformed scenarios and unavailable baselines', () => {
++  const { cwd, scenario, args } = fixture();
++  scenario([{ name: 'typo', trace: '0', redraw: true }]);
++  assert.throws(() => execute(args(), cwd), /unknown field "redraw"/);
++  scenario([{ name: 'missing sample', trace: '0', expect: [{ t_ms: 1, awake: [] }] }]);
++  assert.throws(() => execute(args(), cwd), /expects a sample at 1 ms/);
++  scenario([{ name: 'missing channel', trace: '0', expect: [{ t_ms: 0, channels: { absent: 0 } }] }]);
++  assert.throws(() => execute(args(), cwd), (error) => error.extra.source === 'expectation'
++    && error.extra.difference.field === 'channels.absent' && error.extra.difference.actualMissing === true);
++  scenario([{ name: 'older format', trace: '0' }]);
++  write(join(cwd, 'older-cli.cjs'), 'console.log(JSON.stringify({ ok: false, error: "unsupported schema" })); process.exitCode = 1;');
++  assert.throws(() => execute([...args(), '--baseline-cli=older-cli.cjs'], cwd), (error) =>
++    error.extra.case === 'older format' && error.extra.reason === 'unsupported schema');
++});

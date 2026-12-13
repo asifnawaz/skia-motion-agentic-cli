@@ -1,0 +1,10 @@
+dec3520 e74ffe7b909e23204bfc81ca5c551afee0272c60 skills/skia-motion-agentic-cli/SKILL.md
+dec3520 0abcbd64ea0886a7d14ed9fe8209b07a1924fe80 src/asset-guide.js
+dec3520 e35734b47bf4beef7496f55e709d200f6e065497 src/asset-replay.js
+dec3520 1b71408a4f192c068577be0936c485eda9ac1640 src/asset.js
+dec3520 51079239fa0a5a7e794787f71e444d73a3d18578 src/cli.js
+dec3520 4413985d56e78b2f07c035041ec2189292da1d2b test/unit/asset-replay.test.js
+7e0c023 0aac920310a7b275dbce9c7dda97f16c6938b459 runtime/asset-draw.ts
+7e0c023 d6378605900d72c30b26c936024f9c7c0e2bf4db runtime/mobile.tsx
+7e0c023 47bdd0510094430482aa104d549f6396e79e9371 test/unit/mobile-layout.test.js
+7e0c023 9553ce0e0901b94bd8d8732ccefbfd41378139ff test/unit/worklets.test.js

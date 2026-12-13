@@ -1,0 +1,475 @@
+diff --git a/runtime/asset-draw.ts b/runtime/asset-draw.ts
+index cb5155e1af76e5d144908318e63b31362c130a22..0aac920310a7b275dbce9c7dda97f16c6938b459 100644
+--- a/runtime/asset-draw.ts
++++ b/runtime/asset-draw.ts
+@@ -15,23 +15,26 @@ type DrawableMesh = Omit<MeshNode, 'pins'> & {
+   fixedPositions?: Point[];
+   textureCoords?: Point[];
+ };
++type BoundTextNode = AssetTextNode & { text: { value: string }; textIndex: number };
+ type DrawableNode =
+   | (Omit<Extract<AssetNode, { kind: 'group' }>, 'children'> & {
+       children: readonly DrawableNode[];
+       preparedClip?: SkPath;
+     })
+   | DrawableMesh
+-  | (AssetTextNode & { paragraph?: SkParagraph })
++  | (AssetTextNode & { paragraph?: SkParagraph; textIndex?: number })
+   | (DrawableShape & { preparedPath?: SkPath; preparedPaint?: SkPaint });
+ 
+ type DrawableShape = Exclude<AssetNode, { kind: 'group' | 'mesh' | 'text' }>;
+ type TextValues = Readonly<Record<string, string>>;
++export type PreparedAssetText = readonly ({ value: string; paragraph: SkParagraph } | null)[];
+ 
+ export type DrawableAsset = Pick<MotionAsset, 'channels'> & {
+   artboard: Omit<MotionAsset['artboard'], 'nodes'> & { nodes: readonly DrawableNode[] };
+   meshShaders?: AssetMeshShaders;
+   fontProvider?: SkTypefaceFontProvider;
+   textBindings?: readonly string[];
++  boundText?: readonly BoundTextNode[];
+   palette?: Palette;
+ };
+ export type AssetImages = Readonly<Record<string, SkImage>>;
+@@ -154,12 +157,13 @@ function makeParagraph(node: AssetTextNode, text: string, provider?: SkTypefaceF
+ 
+ function prepareNode(
+   node: AssetNode, images: AssetImages, shaders: Record<string, SkShader>, shadersByImage: Map<SkImage, SkShader>,
+-  provider: SkTypefaceFontProvider | undefined, textBindings: Set<string>, palette: Palette,
++  provider: SkTypefaceFontProvider | undefined, boundText: BoundTextNode[], palette: Palette,
+ ): DrawableNode {
+   if (node.kind === 'text') {
+     if (typeof node.text === 'string') return { ...node, paragraph: makeParagraph(node, node.text, provider) };
+-    textBindings.add(node.text.value);
+-    return node;
++    const binding = { ...node, text: node.text, textIndex: boundText.length };
++    boundText.push(binding);
++    return binding;
+   }
+   const commands = node.kind === 'group' ? node.clip : node.kind === 'path' ? node.commands : undefined;
+   const prepared = commands?.every(([, ...coordinates]) => coordinates.every((value) => typeof value === 'number'))
+@@ -168,7 +172,7 @@ function prepareNode(
+   if (node.kind === 'group') {
+     const { points: _points, ...drawing } = node;
+     return { ...drawing, preparedClip: prepared, children: node.children.map((child) =>
+-      prepareNode(child, images, shaders, shadersByImage, provider, textBindings, palette)) };
++      prepareNode(child, images, shaders, shadersByImage, provider, boundText, palette)) };
+   }
+   if (node.kind === 'mesh') {
+     const image = images[node.image];
+@@ -179,7 +183,7 @@ function prepareNode(
+     }
+     const pins = node.pins && Object.values(node.pins).filter((pin) => pin.children?.length).map((pin) => ({
+       ...pin,
+-      children: pin.children!.map((child) => prepareNode(child, images, shaders, shadersByImage, provider, textBindings, palette)),
++      children: pin.children!.map((child) => prepareNode(child, images, shaders, shadersByImage, provider, boundText, palette)),
+     }));
+     const fixed = node.vertices.every(([x, y]) => typeof x === 'number' && typeof y === 'number');
+     return {
+@@ -208,17 +212,34 @@ export function prepareAssetDrawing(asset: MotionAsset, images: AssetImages = {}
+     if (!typeface) throw new Error(`fonts.${name}: Skia could not decode the font`);
+     fontProvider.registerFont(typeface, name);
+   }
+-  const textBindings = new Set<string>();
++  const boundText: BoundTextNode[] = [];
+   const palette = asset.palette ?? {};
+-  const nodes = asset.artboard.nodes.map((node) => prepareNode(node, images, shaders, shadersByImage, fontProvider, textBindings, palette));
++  const nodes = asset.artboard.nodes.map((node) => prepareNode(node, images, shaders, shadersByImage, fontProvider, boundText, palette));
+   return {
+     channels: asset.channels, artboard: { ...asset.artboard, nodes }, meshShaders: shaders,
+     ...(fontProvider && { fontProvider }),
+-    ...(textBindings.size && { textBindings: [...textBindings] }),
++    ...(boundText.length && { boundText, textBindings: [...new Set(boundText.map((node) => node.text.value))] }),
+     ...(asset.palette && { palette }),
+   };
+ }
+ 
++/** Keep at most one layout per text node for a single player. */
++export function prepareAssetText(
++  drawing: DrawableAsset, values: TextValues, previous?: PreparedAssetText,
++): PreparedAssetText | undefined {
++  'worklet';
++  const nodes = drawing.boundText;
++  if (!nodes) return undefined;
++  let next: (PreparedAssetText[number])[] | undefined;
++  for (const node of nodes) {
++    const value = values[node.text.value] ?? '';
++    if ((previous?.[node.textIndex]?.value ?? '') === value) continue;
++    next ??= previous ? [...previous] : nodes.map(() => null);
++    next[node.textIndex] = value ? { value, paragraph: makeParagraph(node, value, drawing.fontProvider) } : null;
++  }
++  return next ?? previous ?? nodes.map(() => null);
++}
++
+ /** Warmed images may be different native objects. Prepare their shaders with the same geometry. */
+ export function rebindAssetMeshShaders(drawing: DrawableAsset, images: AssetImages): DrawableAsset {
+   const names = Object.keys(drawing.meshShaders ?? {});
+@@ -271,7 +292,8 @@ function drawStroke(
+ 
+ function drawNodes(
+   canvas: SkCanvas, nodes: readonly DrawableNode[], channels: Channels, images: AssetImages, shaders: AssetMeshShaders,
+-  values: TextValues, fonts: SkTypefaceFontProvider | undefined, palette: Palette, layout?: ReturnType<typeof fitAsset>,
++  values: TextValues, fonts: SkTypefaceFontProvider | undefined, palette: Palette,
++  preparedText?: PreparedAssetText, layout?: ReturnType<typeof fitAsset>,
+ ): void {
+   'worklet';
+   for (const node of nodes) {
+@@ -282,11 +304,15 @@ function drawNodes(
+       canvas.rotate(read(node.rotation, channels), 0, 0);
+       canvas.scale(read(node.scaleX, channels, 1), read(node.scaleY, channels, 1));
+       if (node.clip) canvas.clipPath(node.preparedClip ?? makePath(node.clip, channels), ClipOp.Intersect, true);
+-      drawNodes(canvas, node.children, channels, images, shaders, values, fonts, palette);
++      drawNodes(canvas, node.children, channels, images, shaders, values, fonts, palette, preparedText);
+       canvas.restore();
+       continue;
+     }
+     if (node.kind === 'text') {
++      if (preparedText && node.textIndex !== undefined) {
++        preparedText[node.textIndex]?.paragraph.paint(canvas, read(node.x, channels), read(node.y, channels));
++        continue;
++      }
+       const content = typeof node.text === 'string' ? node.text : values[node.text.value] ?? '';
+       if (content) {
+         const paragraph = node.paragraph ?? makeParagraph(node, content, fonts);
+@@ -303,7 +329,7 @@ function drawNodes(
+           const { x, y } = meshPinPosition(node, pin, channels);
+           canvas.save();
+           canvas.translate(x, y);
+-          drawNodes(canvas, pin.children, channels, images, shaders, values, fonts, palette);
++          drawNodes(canvas, pin.children, channels, images, shaders, values, fonts, palette, preparedText);
+           canvas.restore();
+         }
+       }
+@@ -345,7 +371,7 @@ function drawNodes(
+ /** Draw the resolved pose inside a viewport, preserving artboard coordinates and aspect ratio. */
+ export function drawAsset(
+   canvas: SkCanvas, asset: DrawableAsset, pose: Channels, width: number, height: number,
+-  images: AssetImages = {}, values: TextValues = {}, options?: AssetLayoutOptions,
++  images: AssetImages = {}, values: TextValues = {}, options?: AssetLayoutOptions, preparedText?: PreparedAssetText,
+ ): void {
+   'worklet';
+   if (width <= 0 || height <= 0) return;
+@@ -361,6 +387,9 @@ export function drawAsset(
+     ? Skia.XYWHRect(-offsetX, -offsetY, board.width + spaceX, board.height + spaceY)
+     : Skia.XYWHRect(0, 0, board.width, board.height);
+   canvas.clipRect(bounds, ClipOp.Intersect, true);
+-  drawNodes(canvas, board.nodes, { ...asset.channels, ...pose }, images, asset.meshShaders ?? {}, values, asset.fontProvider, asset.palette ?? {}, layout);
++  drawNodes(
++    canvas, board.nodes, { ...asset.channels, ...pose }, images, asset.meshShaders ?? {}, values,
++    asset.fontProvider, asset.palette ?? {}, preparedText, layout,
++  );
+   canvas.restore();
+ }
+diff --git a/runtime/mobile.tsx b/runtime/mobile.tsx
+index 5216d66f88cb706088132edb97b65e5a1acf9ce6..d6378605900d72c30b26c936024f9c7c0e2bf4db 100644
+--- a/runtime/mobile.tsx
++++ b/runtime/mobile.tsx
+@@ -4,7 +4,7 @@ import { AppState, Pressable, StyleSheet, View, type LayoutChangeEvent, type Vie
+ import { Canvas, Picture, Skia, createPicture, type SkCanvas } from 'react-native-skia';
+ import { useAnimatedReaction, useDerivedValue, useSharedValue, type SharedValue } from 'react-native-reanimated';
+ import { assetMarkerEvents, type AssetMarkerEvent, type AssetSemantic } from './asset';
+-import { drawAsset, type AssetImages, type DrawableAsset } from './asset-draw';
++import { drawAsset, prepareAssetText, type AssetImages, type DrawableAsset, type PreparedAssetText } from './asset-draw';
+ import { loadMotionAsset, type LoadedMotionAsset } from './asset-load';
+ import { fitAsset, type AssetLayoutOptions } from './asset-layout';
+ import { useMachine, type MachineHandle, type MachineInputs, type MachineValues } from './useMachine';
+@@ -64,6 +64,16 @@ function readChannels(base: Pose['channels'], channels?: MotionSharedNumbers) {
+   return values;
+ }
+ 
++function readText(names: readonly string[] | undefined, readValue: (name: string) => unknown) {
++  'worklet';
++  const values: Record<string, string> = {};
++  for (const name of names ?? []) {
++    const value = readValue(name);
++    if (typeof value === 'string') values[name] = value;
++  }
++  return values;
++}
++
+ function AssetPicture({ drawing, images, pose, snapshot, readOnUI, width, height, layout, channels, active }: {
+   drawing: DrawableAsset;
+   images: AssetImages;
+@@ -87,16 +97,30 @@ function AssetPicture({ drawing, images, pose, snapshot, readOnUI, width, height
+       }
+     },
+   );
++  const preparedText = useSharedValue<PreparedAssetText | undefined>(undefined);
++  const { textBindings } = drawing;
++  useAnimatedReaction(
++    () => {
++      if (!snapshot) return undefined;
++      // The mapper subscribes to captured shared values, and readOnUI hides its snapshot.
++      void snapshot.value;
++      return readText(textBindings, readOnUI);
++    },
++    (values) => {
++      if (!values) return;
++      const previous = preparedText.value;
++      const next = prepareAssetText(drawing, values, previous);
++      if (next !== previous) preparedText.value = next;
++    },
++  );
+   const picture = useDerivedValue(() => {
+-    // The mapper subscribes to captured shared values, and readOnUI hides its snapshot.
+-    void snapshot?.value;
+-    const values: Record<string, string> = {};
+-    for (const name of drawing.textBindings ?? []) {
+-      const value = readOnUI(name);
+-      if (typeof value === 'string') values[name] = value;
+-    }
++    // The first picture may be recorded before the reaction runs on the UI thread.
++    const text = preparedText.value;
++    const values = text === undefined && textBindings ? readText(textBindings, readOnUI) : undefined;
+     return createPicture(
+-      (canvas) => drawAsset(canvas, drawing, { ...pose.value.channels, ...overrides.value }, width, height, images, values, layout),
++      (canvas) => drawAsset(
++        canvas, drawing, { ...pose.value.channels, ...overrides.value }, width, height, images, values, layout, text,
++      ),
+       Skia.XYWHRect(0, 0, width, height),
+     );
+   });
+@@ -244,22 +268,30 @@ export type MotionClipOptions = AssetLayoutOptions & {
+   text?: Readonly<Record<string, string>>;
+ };
+ 
+-/** Sample one named clip at absolute local time and paint into the supplied Skia canvas. */
+-export function drawMotionClip(
++function clipText(asset: LoadedMotionAsset, text?: MotionClipOptions['text']) {
++  'worklet';
++  return readText(asset.drawing.textBindings, (key) => text?.[key] ?? asset.machine.values?.[key]?.default);
++}
++
++function drawClip(
+   canvas: SkCanvas, asset: LoadedMotionAsset, name: string, timeMs: number, options: MotionClipOptions,
++  text?: ReturnType<typeof clipText>, preparedText?: PreparedAssetText,
+ ): void {
+   'worklet';
+   if (!Object.hasOwn(asset.clips, name)) throw new Error(`Unknown motion clip "${name}"`);
+   const clip = asset.clips[name]!;
+   const time = options.reduced ? clip.reducedAt ?? clip.ms
+     : Math.max(0, Math.min(clip.ms, Number.isFinite(timeMs) ? timeMs : 0));
+-  const text: Record<string, string> = {};
+-  for (const key of asset.drawing.textBindings ?? []) {
+-    const value = options.text?.[key] ?? asset.machine.values?.[key]?.default;
+-    if (typeof value === 'string') text[key] = value;
+-  }
+   drawAsset(canvas, asset.drawing, readChannels(clip.play(time).channels, options.channels),
+-    options.width, options.height, asset.images, text, options);
++    options.width, options.height, asset.images, text, options, preparedText);
++}
++
++/** Sample one named clip at absolute local time and paint into the supplied Skia canvas. */
++export function drawMotionClip(
++  canvas: SkCanvas, asset: LoadedMotionAsset, name: string, timeMs: number, options: MotionClipOptions,
++): void {
++  'worklet';
++  drawClip(canvas, asset, name, timeMs, options, clipText(asset, options.text));
+ }
+ 
+ /** Compose a host-controlled clip inside an existing Skia Canvas. */
+@@ -269,8 +301,11 @@ export function MotionPicture({ asset, clip, timeMs, ...options }: MotionClipOpt
+   timeMs: SharedValue<number>;
+ }) {
+   if (!Object.hasOwn(asset.clips, clip)) throw new Error(`Unknown motion clip "${clip}"`);
++  const { text } = options;
++  const values = useMemo(() => clipText(asset, text), [asset, text]);
++  const preparedText = useMemo(() => prepareAssetText(asset.drawing, values), [asset, values]);
+   const picture = useDerivedValue(() => createPicture(
+-    (canvas) => drawMotionClip(canvas, asset, clip, timeMs.value, options),
++    (canvas) => drawClip(canvas, asset, clip, timeMs.value, options, values, preparedText),
+     Skia.XYWHRect(0, 0, options.width, options.height),
+   ));
+   return <Picture picture={picture} />;
+diff --git a/test/unit/mobile-layout.test.js b/test/unit/mobile-layout.test.js
+index 84c2e1fdb4bfde1e3f2ac8dacf87d198af2507bf..47bdd0510094430482aa104d549f6396e79e9371 100644
+--- a/test/unit/mobile-layout.test.js
++++ b/test/unit/mobile-layout.test.js
+@@ -22,9 +22,26 @@ function harness() {
+   let slot = 0;
+   let live;
+   let preparedPaths = 0;
+-  const binding = { value: undefined };
+-  let reaction;
+-  let previous;
++  const bindings = [];
++  const reactions = [];
++  const snapshot = { value: {} };
++  const layouts = [];
++  let sharedSlot = 0;
++  let reactionSlot = 0;
++  let labels = [];
++  const mountPicture = (view) => {
++    sharedSlot = 0;
++    reactionSlot = 0;
++    const picture = view.props.children[0].props.children;
++    return picture.type(picture.props);
++  };
++  const updateReactions = () => {
++    for (const reaction of reactions) {
++      const next = reaction.prepare();
++      reaction.apply(next, reaction.previous);
++      reaction.previous = next;
++    }
++  };
+   const jsx = (type, props) => ({ type, props });
+   const modules = {
+     'react/jsx-runtime': { jsx, jsxs: jsx },
+@@ -48,13 +65,29 @@ function harness() {
+     },
+     'react-native-skia': {
+       Canvas: 'Canvas', Picture: 'Picture', TileMode: { Clamp: 0 }, BlurStyle: { Normal: 0 },
+-      createPicture: () => ({}),
++      createPicture: (draw) => {
++        labels = [];
++        draw({ save() {}, restore() {}, translate() {}, scale() {}, clipRect() {} });
++        return labels;
++      },
++      ClipOp: { Intersect: 1 }, TextAlign: { Start: 0, End: 1 }, TextDirection: { LTR: 0, RTL: 1 },
+       Skia: {
+         XYWHRect: (...rect) => rect,
+         Color: () => [0, 0, 0, 1],
+         Paint: () => ({ setAntiAlias() {}, setColor() {}, setAlphaf() {}, setShader() {}, setMaskFilter() {} }),
+         Shader: { MakeRadialGradient: () => ({}) },
+         MaskFilter: { MakeBlur: () => ({}) },
++        ParagraphBuilder: { Make(style) {
++          let text;
++          return {
++            pushStyle() {},
++            addText(value) { text = value; },
++            build: () => ({
++              layout(width) { layouts.push([text, width, style.textDirection]); },
++              paint(_canvas, x, y) { labels.push([text, x, y]); },
++            }),
++          };
++        } },
+         PathBuilder: { Make: () => {
+           preparedPaths++;
+           return { moveTo() {}, lineTo() {}, close() {}, detach: () => ({}) };
+@@ -62,14 +95,17 @@ function harness() {
+       },
+     },
+     'react-native-reanimated': {
+-      useSharedValue: () => binding,
+-      useDerivedValue: (compute) => ({ value: compute() }),
+-      useAnimatedReaction: (prepare, apply) => { reaction = { prepare, apply }; },
++      useSharedValue: (value) => (bindings[sharedSlot++] ??= { value }),
++      useDerivedValue: (compute) => ({ get value() { return compute(); } }),
++      useAnimatedReaction: (prepare, apply) => {
++        const index = reactionSlot++;
++        reactions[index] = { prepare, apply, previous: reactions[index]?.previous };
++      },
+     },
+     'machine-stub': {
+-      useMachine: (_machine, _clips, options) => {
++      useMachine: (machine, _clips, options) => {
+         live = options.live;
+-        return { pose: { value: { channels: {} } } };
++        return { pose: { value: { channels: {} } }, snapshot, readOnUI: (name) => snapshot.value[name] ?? machine.values?.[name]?.default };
+       },
+     },
+   };
+@@ -85,20 +121,68 @@ function harness() {
+       view.props.onLayout({ nativeEvent: { layout: { width, height } } });
+     },
+     live: () => live,
+-    load: () => module.exports.loadMotionAsset(source),
++    load: (input = source) => module.exports.loadMotionAsset(input),
+     preload: module.exports.preloadMotionAsset,
+     preparedPaths: () => preparedPaths,
++    layouts,
++    setValues: (values) => { snapshot.value = values; },
+     sampleChannels(view) {
+-      const picture = view.props.children[0].props.children;
+-      picture.type(picture.props);
+-      const next = reaction.prepare();
+-      reaction.apply(next, previous);
+-      previous = next;
+-      return binding.value;
++      mountPicture(view);
++      updateReactions();
++      return bindings[0].value;
+     },
++    prepareFrame(view) {
++      const drawing = mountPicture(view);
++      return { updateReactions, draw: () => drawing.props.picture.value };
++    },
++    prepareClip: (props) => module.exports.MotionPicture(props).props.picture,
+   };
+ }
+ 
++test('MotionPlayer reuses bound paragraphs across draws and updates only the changed labels', () => {
++  const app = harness();
++  const text = (binding, width, y, direction) => ({
++    kind: 'text', text: { value: binding }, x: 'healthWidth', y, width, direction, fontSize: 16, fill: '#ffffff',
++  });
++  const scene = JSON.parse(source);
++  scene.machine.values.title = { type: 'string', default: 'مرحبا' };
++  scene.machine.values.hint = { type: 'string', default: 'Ready' };
++  scene.artboard.nodes = [text('title', 140, 12, 'rtl'), text('title', 90, 22, 'rtl'), text('hint', 80, 42, 'ltr')];
++  const loaded = app.load(JSON.stringify(scene));
++  const healthWidth = { value: 10 };
++  const props = { source: loaded, channels: { healthWidth } };
++  app.layout(app.render(props), 360, 138);
++  const frame = app.prepareFrame(app.render(props));
++  assert.deepEqual(frame.draw(), [['مرحبا', 169, 12], ['مرحبا', 169, 22], ['Ready', 169, 42]]);
++  frame.updateReactions();
++  const warmedLayouts = app.layouts.length;
++  for (let x = 0; x < 600; x++) {
++    healthWidth.value = x;
++    frame.updateReactions();
++    assert.deepEqual(frame.draw(), [['مرحبا', x, 12], ['مرحبا', x, 22], ['Ready', x, 42]]);
++  }
++  assert.equal(app.layouts.length, warmedLayouts);
++  app.setValues({ title: '', hint: 'Done' });
++  frame.updateReactions();
++  assert.deepEqual(frame.draw(), [['Done', 599, 42]]);
++  assert.deepEqual(app.layouts.slice(warmedLayouts), [['Done', 80, 0]]);
++
++  const another = harness();
++  another.layout(another.render(props), 360, 138);
++  const independent = another.prepareFrame(another.render(props));
++  independent.updateReactions();
++  assert.deepEqual(independent.draw().map(([label]) => label), ['مرحبا', 'مرحبا', 'Ready']);
++
++  const before = app.layouts.length;
++  const timeMs = { value: 0 };
++  const clip = app.prepareClip({ asset: loaded, clip: 'healthFull', timeMs, width: 360, height: 138, text: { title: 'New' } });
++  for (let i = 0; i < 10; i++) {
++    timeMs.value = i;
++    assert.deepEqual(clip.value.map(([label]) => label), ['New', 'New', 'Ready']);
++  }
++  assert.deepEqual(app.layouts.slice(before), [['New', 140, 1], ['New', 90, 1], ['Ready', 80, 0]]);
++});
++
+ test('paused players hold their external channels and sample the newest value on resume', () => {
+   const app = harness();
+   const healthWidth = { value: 100 };
+diff --git a/test/unit/worklets.test.js b/test/unit/worklets.test.js
+index 32e8e7737c6197f48ba33baecefd2fee2a2180fa..9553ce0e0901b94bd8d8732ccefbfd41378139ff 100644
+--- a/test/unit/worklets.test.js
++++ b/test/unit/worklets.test.js
+@@ -261,7 +261,7 @@ test('production Worklets transform preserves asset tracks, marker crossings and
+       meshDraws.push({ ...JSON.parse(JSON.stringify(vertices)), blend, alpha: paint.alpha, shader: paint.shader });
+     },
+   };
+-  const { decodeAssetImages, drawAsset, prepareAssetDrawing, rebindAssetMeshShaders } = load('runtime/asset-draw.ts', {
++  const { decodeAssetImages, drawAsset, prepareAssetDrawing, prepareAssetText, rebindAssetMeshShaders } = load('runtime/asset-draw.ts', {
+     './asset': runtime,
+     './asset-layout': load('runtime/asset-layout.ts', {}, 'production'),
+     './asset-mesh': load('runtime/asset-mesh.ts', {}, 'production'),
+@@ -273,11 +273,14 @@ test('production Worklets transform preserves asset tracks, marker crossings and
+     },
+   }, 'production');
+   assert.equal(typeof drawAsset.__workletHash, 'number');
++  assert.equal(typeof prepareAssetText.__workletHash, 'number');
+   const images = decodeAssetImages(asset);
+   const drawing = prepareAssetDrawing(asset, images);
+   const fixedPaths = pathBuilds;
+   assert.ok(fixedPaths > 0);
+-  drawAsset(canvas, drawing, pose.channels, 320, 260, images, { title: 'مرحبا' });
++  const preparedText = prepareAssetText(drawing, { title: 'مرحبا' });
++  assert.equal(prepareAssetText(drawing, { title: 'مرحبا' }, preparedText), preparedText);
++  drawAsset(canvas, drawing, pose.channels, 320, 260, images, undefined, undefined, preparedText);
+   assert.deepEqual(fonts, [['font', 'ui']]);
+   assert.deepEqual(paragraphs, [['مرحبا', 8, 10, 120, 0, 5]]);
+   assert.equal(pathBuilds, fixedPaths + 1, 'the channel-driven clip is the only path rebuilt');
