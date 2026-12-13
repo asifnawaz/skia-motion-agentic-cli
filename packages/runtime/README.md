@@ -4,8 +4,14 @@ Play interactive `.skmotion` assets in React Native and Expo. A file can contain
 
 ## Install
 
+Upgrading from 4.0.0? Keep your existing files. New compact packs need
+`skmo-v1-compact-tracks` in the installed `skacRuntime.assetContainers`.
+A legacy container does not make new drawing fields readable by 4.0.0.
+See `skac docs upgrade` in the matching CLI for rollout and rollback.
+Check [native setup](#upgrade-to-c-playback) before loading assets.
+
 ```sh
-npm install skia-motion-runtime
+npm install --save-exact skia-motion-runtime
 ```
 
 The app supplies React 19+, React Native 0.79+, `react-native-skia` 3+, Reanimated 4+, and `react-native-worklets` 0.7+. In Expo, use a development build that includes Skia v3.
@@ -132,3 +138,42 @@ TypeScript reference with the bundled fixtures. The test needs a C++17 compiler 
 headers (`CXX` / `SKAC_NODE_HEADERS` can override discovery). Optionally pass a local pack
 with `npm run test:native-sampler -- /path/to/file.skmotion`. This test uses a Node binding,
 not a React Native integration test or a phone rendering benchmark.
+
+### Drive motion from an audio clock
+
+The host owns the audio player. For a single exactly synced clip, supply the
+current media position (milliseconds) to `MotionPicture` as `timeMs`. This also
+lets pause/seek follow the actual recording position rather than a second clock.
+
+For discrete events use the optional dependency-free
+`skia-motion-runtime/audio-timeline` entry:
+
+```ts
+import { createAudioCueCursor } from 'skia-motion-runtime/audio-timeline';
+
+const cues = createAudioCueCursor([
+  { name: 'showWord', ms: 320 },
+  { name: 'showMeaning', ms: 1250 },
+]);
+
+// The host calls update using its player's actual elapsed milliseconds.
+function update(mediaMs: number) {
+  const batch = cues.sample(mediaMs);
+  // On rewind, first restore the target's start state, then apply due cues.
+  applyToHostMotion(batch);
+}
+```
+
+`applyToHostMotion` is your app's event handler, not a runtime API. On ordinary
+forward playback, dispatch newly due triggers using the mounted player's
+`fire` method. The cursor preserves the authored timestamps so a deterministic
+simulation can rebuild history at those times; firing all past triggers into a
+live player at your seek destination does **not** reconstruct the historical
+pose. For seekable playback without state history, prefer `MotionPicture`
+driven by the media position. On a source change call `cues.reset()` or construct
+a new cursor. The `./expo-audio` entry is the opposite direction: motion markers
+request playback of their embedded audio by the host.
+
+### Media-clock scenes
+
+For a packed multi-layer animation driven by separately loaded audio, use `MotionTimelinePicture` inside a Skia `Canvas`. Provide the host's media position as `timeMs`, the scene duration, and the cue sheet. It keeps looping layers while following one absolute clock, including backward seeks. It does not create or play an audio player. Use `MotionPlayer` for live touch/state input, and `MotionPicture` for one named clip.

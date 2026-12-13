@@ -2,7 +2,7 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src blob: data:; img-src blob: data:; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src blob: data:; img-src blob: data:; /* skac-media-src */ base-uri 'none'">
 <title>Skac preview</title>
 <style>
   /* skac-ui-font */
@@ -54,5 +54,7 @@
     <h2>Inputs</h2>
     <div id="inputs" class="inputs"></div>
   </section>
+  <audio id="audio" preload="metadata" hidden></audio>
+  <p id="audio-status" role="status" hidden></p>
   <p id="states"></p>
 </main>

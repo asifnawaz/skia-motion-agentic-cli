@@ -18,6 +18,10 @@ trigger flashes a feathered highlight and emits a marker. Every animation on thi
 frame by frame by `skac asset frame`, which runs the app's own Skia draw code, from the sample
 files and the inputs shown beside them.
 
+**Upgrading from 4.0.0?** Existing files still play. The unreleased CLI
+can write compact packs by default that 4.0.0 apps cannot read.
+[Check pack compatibility before replacing assets](docs/upgrade.md).
+
 ## Author a motion asset
 
 Install the CLI and try the fighting HUD:
@@ -109,10 +113,11 @@ import { useRef } from 'react';
 import { Button } from 'react-native';
 import {
   MotionPlayer,
+  type MotionAssetData,
   type MotionPlayerHandle,
 } from 'skia-motion-runtime';
 
-export function VersusHUD({ source }: { source: string }) {
+export function VersusHUD({ source }: { source: MotionAssetData }) {
   const player = useRef<MotionPlayerHandle>(null);
 
   return (
@@ -185,6 +190,11 @@ channel name to animate the amount. Layer a feathered shape beneath a sharp one 
 glow, or offset a darker copy for a shadow. The mobile renderer uses Skia's blur mask.
 Use `skac asset guide feathering` for examples.
 
+For HTML Canvas ports, run `skac asset guide canvas-to-skac` and `skac asset sample canvas-loop`.
+For captioned videos or narrated lessons, start with `skac asset guide explainer` and
+[the visual verification workflow](docs/motion/explainer-verification.md). It separates effects the schema accepts
+from what PNG, browser preview, and the app actually verify.
+
 Embed a painted layer or sprite in the same `.skmotion` file with `skac asset image art.webp`.
 Put the output’s `uri` in the scene’s `images` map and reference it from an image node.
 Image layers can change opacity and move with their group. A group can use an animatable path to clip its
@@ -201,7 +211,7 @@ npx skills add asifnawaz/skia-motion-agentic-cli
 ```
 
 When pinning a CLI release, use the skill bundled with that exact install or pin its Git tag.
-[Version-matched skill setup](docs/upgrade.md#migrate-an-asset-only-when-the-format-requires-it)
+[Version-matched skill setup](docs/upgrade.md#match-the-agent-skill)
 
 ### Check animated relationships before rendering
 
@@ -258,6 +268,11 @@ smaller than its export is filtered through mip levels, so one export serves eve
 RGBA estimates are width × height × 4 and exclude driver overhead and mip levels, which add a third. In a separate
 compression test, the 376 KB painted motion file compressed to 281 KB with gzip or Zstd and
 280 KB with Brotli. These are transport sizes. The decoded textures have the same dimensions.
+
+## Export a packed scene
+
+If `skac asset` lists `asset video`, use the [packed-scene MP4 workflow](docs/motion/asset-video.md).
+It does not require an app runtime upgrade or certify native performance.
 
 ## Render video with Remotion
 

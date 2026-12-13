@@ -356,3 +356,46 @@ test('the asset templates pass check --strict, so an asset started from one star
     assert.equal(summary.ok, true, name);
   }
 });
+
+test('measured multiline RTL text overlapping another label warns and fails strict, but the repaired frame passes', async () => {
+  const font = new URL('../fixtures/fonts/NotoSansArabic-Subset.ttf', import.meta.url).pathname;
+  const base = { kind: 'text', x: 40, y: 28, width: 190, fontSize: 24, fill: '#002D2A' };
+  const verse = { ...base, id: 'verse', text: 'یہ ایک\nآزمائش ہے', maxLines: 2, direction: 'rtl', fonts: ['Urdu'] };
+  const meaning = { ...base, id: 'meaning', y: 47, text: 'یہ ایک آزمائش ہے', direction: 'rtl', fonts: ['Urdu'] };
+  const asset = {
+    schema: 'skac.asset/1', name: 'ExplainerOverlap', artboard: { width: 260, height: 220, nodes: [verse, meaning] },
+    fontSlots: { Urdu: {} }, channels: {}, clips: { idle: { ms: 1, tracks: {} } },
+    machine: { schema: 'skac.machine/1', layers: [{ name: 'main', entry: 'idle', states: { idle: { clip: 'idle' } } }] },
+  };
+  const { cwd, file, run } = setup(asset);
+  const fontArg = `--font=Urdu=${font}`;
+  const unmeasured = await run('check', file);
+  assert.deepEqual(unmeasured.textClear.textOverlap, { measuredNodes: 0, unmeasured: ['verse', 'meaning'], errors: 0, warnings: 0 });
+  const warned = await execute(['asset', 'check', file, fontArg], cwd);
+  assert.deepEqual(warned.textClear.textOverlap, { measuredNodes: 2, unmeasured: [], errors: 0, warnings: 1 });
+  const collision = warned.warnings.find(({ code }) => code === 'text-overlap');
+  assert.equal(collision.node, 'verse');
+  assert.equal(collision.text, 'meaning');
+  assert.equal(collision.textValue, meaning.text);
+  assert.ok(collision.overlap.width > 0 && collision.overlap.height > 0);
+  const strict = await failure(() => run('check', file, fontArg));
+  assert.equal(strict.extra.problems[0].code, 'text-overlap');
+  assert.deepEqual(strict.extra.textClear.textOverlap, { measuredNodes: 2, unmeasured: [], errors: 1, warnings: 0 });
+  const bad = await run('frame', file, fontArg, '--out=overlap.png');
+  assert.equal(readFileSync(bad.file).subarray(1, 4).toString(), 'PNG');
+  writeFileSync(file, JSON.stringify({ ...asset, allowOverlap: [{ nodes: ['meaning', 'verse'], reason: 'intentional text treatment' }] }));
+  assert.equal((await run('check', file, fontArg)).textClear.textOverlap.errors, 0);
+  meaning.y = 130;
+  writeFileSync(file, JSON.stringify(asset));
+  const good = await run('frame', file, fontArg, '--out=clear.png');
+  assert.notDeepEqual(readFileSync(good.file), readFileSync(bad.file));
+  assert.deepEqual((await run('check', file, fontArg)).textClear.textOverlap, { measuredNodes: 2, unmeasured: [], errors: 0, warnings: 0 });
+
+  Object.assign(meaning, { x: 'meaningX', y: 47 });
+  asset.channels.meaningX = 240;
+  asset.clips.idle = { ms: 400, tracks: { meaningX: [[0, 240], [200, 40], [400, 240]] } };
+  writeFileSync(file, JSON.stringify(asset));
+  const moving = await run('check', file, fontArg, '--trace=0,150,200,250,400,650');
+  assert.deepEqual(moving.textClear.textOverlap, { measuredNodes: 2, unmeasured: [], errors: 0, warnings: 1 });
+  assert.ok(moving.warnings.some(({ code }) => code === 'text-overlap-in-flight'));
+});

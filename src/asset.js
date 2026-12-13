@@ -5,8 +5,9 @@ import { basename, dirname, extname, join, resolve } from 'node:path';
 import { parseCommands } from './args.js';
 import { verifyRigContract } from './asset-rig-contract.js';
 import { auditMotion } from './asset-motion-audit.js';
-import { assetGuide } from './asset-guide.js';
-import { previewHTML } from './asset-preview.js';
+import { assetGuide, searchAssetGuides } from './asset-guide.js';
+import { previewHTML, readPreviewAudioTimeline } from './asset-preview.js';
+import { renderAssetVideo, videoTiming } from './asset-video.js';
 import { extentKey, measureImageInk, measureTextExtents, measureTextLayout } from './asset-text-layout.js';
 import { platesOf, textInPlate } from './asset-plate.js';
 import { causalChain } from './asset-chain.js';
@@ -21,6 +22,9 @@ import { formatLabel, MIGRATIONS, migrateFile, parseFormat } from './asset-migra
 import { CliError, fail } from './util.js';
 
 const SAMPLES = {
+  'canvas-loop': 'A repeating background on two keys alongside an independent foreground timeline',
+  'kit-street': 'Shared 2D kit example: two rain layers and a lamp glow',
+  'kit-observatory': 'Shared 2D kit example: rain and a moving beacon glow',
   'game-hud': 'Health and ammo bindings, low-health feedback, and a reload cue',
   'reward-counter': 'A real-text XP label with a landing pulse and reduced-motion rest pose',
   sprout: 'Mascot reactions with a host-controlled highlight',
@@ -28,8 +32,8 @@ const SAMPLES = {
 };
 
 const USAGE = [
-  'skac asset guide [workflow|format|binary|text|font-slots|hud|character|lighting|feathering|images|mesh|masking|attachments|layout|playback|performance|migrate]',
-  'skac asset sample [game-hud|reward-counter|sprout|versus-hud] [output.json]',
+  'skac asset guide [topic | --search=words] (omit topic to list guides)',
+  'skac asset sample [name] [output.json] (omit name to list the shipped examples)',
   'skac asset image <file.png|file.webp> [--size=<maxWidth>x<maxHeight>]',
   'skac asset resource <font.ttf|font.otf|cue.wav|cue.mp3|cue.m4a|cue.aac>',
   'skac asset check <file> [--strict] [--text-layout] [--font=slot=font.ttf] [--size=360x640] [--trace=0:2400:16] [--commands=cue@0] (also runs landings, skac/text-clear, skac/text-in-plate and skac/causal-chain)',
@@ -39,9 +43,10 @@ const USAGE = [
   'skac asset build <source.motion.json> [--out=<new-directory>] [--artboard=<name>] [--commands=cue@0.1] [--trace=0,200,500] [--rig-contract=<file.json>] [--require-text-layout] [--strict]',
   'skac asset audit <file> [--clip=<name>] [--trace=0:1000:8] [--commands=cue@0.1] [--channel=angle] [--max-step=12] [--max-hold=100] [--strict]',
   'skac asset storyboard <file> [--clip=<name>] [--trace=0:600:100] [--commands=cue@0.1] [--size=320x180] [--columns=3] [--out=<sheet.png>] [--force]',
-  'skac asset preview <file.skmotion> [--artboard=<name>] [--font=slot=font.ttf] [--size=1200x240] [--out=<preview.html>] [--force]',
+  'skac asset video <file.skmotion> [--duration-ms=2000] [--fps=30] [--size=720x960] [--audio=<embedded-name> | --audio-file=<local-audio> | --audio-timeline=<cues.json>] [--clip=<name> | --commands=cue@0.1] [--out=<video.mp4>] [--force]',
+  'skac asset preview <file.skmotion> [--duration-ms=47000] [--artboard=<name>] [--font=slot=font.ttf] [--size=1200x240] [--audio-timeline=<cues.json>] [--out=<preview.html>] [--force]',
   'skac asset types <file> [--artboard=<name>] [--out=<bindings.d.ts>] [--force|--check]',
-  'skac asset pack <file> [--format=json|binary] [--fonts=host] [--out=<name.skmotion>] [--force]',
+  'skac asset pack <file> [--format=auto|json|binary|compact] [--fonts=host] [--out=<name.skmotion>] [--force]',
   'skac asset unpack <file.skmotion> [--out=<source.motion.json>] [--force]',
   'skac asset migrate <file> [--to=<major.minor>] [--dry-run] [--out=<file>] [--force] (upgrade a file to the current format; prints the steps and changed fields)',
 ];
@@ -65,6 +70,15 @@ function sample(name, output, cwd, force) {
   if (!Object.hasOwn(SAMPLES, name)) fail(`unknown asset sample "${name}"`, 'run skac asset sample to list the examples');
   const path = resolve(cwd, output ?? `${name}.motion.json`);
   if (!force && existsSync(path)) fail(`destination exists: ${path}`, 'pick another destination or pass --force');
+  if (name === 'kit-street' || name === 'kit-observatory') {
+    const build = name === 'kit-street'
+      ? import('../templates/authoring-kit/street.mjs').then(({ createStreet }) => createStreet())
+      : import('../templates/authoring-kit/observatory.mjs').then(({ createObservatory }) => createObservatory());
+    return build.then((scene) => {
+      writeOutput(path, JSON.stringify(scene, null, 2) + '\n', force);
+      return { ok: true, file: path, next: [`skac asset check "${path}"`, `skac asset pack "${path}"`], guide: 'skac asset guide shared-kit' };
+    });
+  }
   mkdirSync(dirname(path), { recursive: true });
   copyFileSync(join(PACKAGE_ROOT, 'templates', 'assets', `${name}.json`), path, force ? 0 : constants.COPYFILE_EXCL);
   return { ok: true, file: path, next: [`skac asset check "${path}"`, `skac asset pack "${path}"`] };
@@ -319,6 +333,15 @@ function readFontOverrides(asset, entries = [], cwd) {
  * The fonts a frame or preview draws with. A slot with no --font draws in the default face, as the app draws a slot the host does not
  * pass, and the result warns font-slot-fallback naming it.
  */
+function svgTextWarnings(asset, warnings) {
+  if (!assetRuntime().assetTextNodes(asset.artboard.nodes).length) return warnings;
+  return [...warnings, {
+    code: 'svg-text-approximate',
+    message: 'SVG text is single-line and may clip at the node width. It does not render paragraph word marks.',
+    fix: 'Verify text with asset frame --out=frame.png or asset storyboard, and use asset check --text-layout for paragraph and overlap diagnostics.',
+  }];
+}
+
 function previewFonts({ fonts, missing }) {
   const warnings = missing.length ? [{
     code: 'font-slot-fallback', slots: missing,
@@ -492,6 +515,13 @@ function rollWarnings(runtime, visual, rows) {
       warnings.push({ code: 'row-runtime', where: `${where}.row`, error: 'a row needs a skia-motion-runtime release that knows row', hint: 'upgrade the app\'s runtime with this asset; older runtimes reject the file' });
       warnings.push({ code: 'row-approx', where: `${where}.row`, error: 'on react-native-skia before 3.10.2, and on React Native Web, the app places a row by its text\'s advances and cap height (no SkParagraph.extendedVisit), so it can sit up to a few points from what check measures', hint: 'ship on react-native-skia 3.10.2 or later for the measured placement' });
     }
+    if (node.row?.wrap) warnings.push({ code: 'row-wrap-runtime', where: `${where}.row.wrap`, error: 'wrapped rows are not supported by runtime 4.0.0', hint: 'ship a runtime that supports row.wrap; check a packed PNG with the real fonts' });
+    if (node.repeat) {
+      warnings.push({ code: 'repeat-runtime', where: `${where}.repeat`, error: 'repeat groups are not supported by runtime 4.0.0', hint: 'ship a runtime that supports repeat; replay count values in packed PNG frames' });
+      if (rows.some(({ values }) => Number(values[node.repeat.count.value]) >= 65) && node.repeat.max >= 65) {
+        warnings.push({ code: 'repeat-envelope', where: `${where}.repeat`, error: 'a sampled grid exceeds 64 copies: bounds use the grid envelope, not individual ink boxes', hint: 'inspect a PNG at that count and profile on the device' });
+      }
+    }
     rowsIn(node.children, `${where}.children`);
   });
   rowsIn(visual.artboard.nodes, 'artboard.nodes');
@@ -516,7 +546,7 @@ function rollWarnings(runtime, visual, rows) {
  * Landings and skac/text-clear over one trace. Every node's drawn box comes from the same pose the player draws. Text takes its laid-out
  * ink from `extents` (laid out with the asset's fonts, host slots via --font) and otherwise the box it declares; `textBoxes` counts which.
  */
-function placement(runtime, visual, rows, viewport, { extents, imageInk }, authored, severities, path, chained) {
+function placement(runtime, visual, rows, viewport, { extents, imageInk }, authored, severities, path, chained, strictLayout) {
   const severity = severities['skac/text-clear'];
   const sources = { layout: 0, declared: 0 };
   const seen = new Set();
@@ -538,13 +568,28 @@ function placement(runtime, visual, rows, viewport, { extents, imageInk }, autho
   const ids = authored?.ids ?? new Map();
   const names = new Map([...ids].map(([id, where]) => [where, id]));
   const found = { samples: rows.length, warnings: rollWarnings(runtime, visual, rows) };
+  const budgets = new Map();
+  const problems = [...chained.problems];
+  for (const { t_ms, entries } of placed) for (const [where, { rowBudget }] of entries) if (rowBudget) {
+    const old = budgets.get(where);
+    if (!old || old.lines < rowBudget.lines) budgets.set(where, { where, t_ms, ...rowBudget, overflow: rowBudget.lines > rowBudget.maxLines });
+  }
+  if (budgets.size) {
+    found.rowWrap = [...budgets.values()];
+    for (const item of found.rowWrap) if (item.overflow) {
+      const finding = { code: 'row-wrap-line-budget', ...item,
+        error: `wrapped row needs ${item.lines} lines, over its ${item.maxLines}-line budget at ${item.t_ms} ms`,
+        hint: 'give the row more width, shorten or page by meaningful segments, then inspect the packed PNG; overflow is not clipped' };
+      if (strictLayout) problems.push({ check: 'row-wrap-line-budget', ...finding });
+      else found.warnings.push(finding);
+    }
+  }
   for (const [where, { text, unresolved }] of fellBack) {
     const characters = unresolved.map((code) => `U+${code.toString(16).toUpperCase().padStart(4, '0')}`).join(', ');
     found.warnings.push({ code: 'text-layout-fallback', where, ...(names.has(where) && { id: names.get(where) }), text,
       error: `"${text}" has characters its fonts lack (${characters}), so check judges its declared box while the phone draws them in a fallback font`,
       hint: 'add a font with those characters to the text\'s fonts, or draw them as an image' });
   }
-  const problems = [...chained.problems];
   if (authored?.landings.length) {
     found.landings = measureLandings(placed, authored.landings, ids, names, visual);
     for (const landing of found.landings) if (landing.problem) problems.push({ check: 'skac/landing', error: landing.problem, hint: landing.hint });
@@ -552,12 +597,12 @@ function placement(runtime, visual, rows, viewport, { extents, imageInk }, autho
   if (severity !== 'off') {
     const reacts = (found.landings ?? []).filter(({ t_ms }) => t_ms !== undefined).map(({ target, t_ms }) => ({ where: ids.get(target), from: t_ms }));
     const { isPlate, icons } = platesOf(visual, { ids, declared: new Map(authored?.plates ?? []) });
-    const { errors, warnings } = textClearance(placed, { ids, names, severity, reacts, isPlate, icons, allow: [
+    const { errors, warnings, textOverlap } = textClearance(placed, { ids, names, severity, reacts, isPlate, icons, allow: [
       ...(authored?.allowOverlap ?? []),
       // A landing says its node belongs on its target.
       ...(authored?.landings ?? []).map(({ node, target }) => ({ nodes: [node, target], reason: 'the landing target' })),
     ] });
-    found.textClear = { severity, textBoxes: sources, errors: errors.length, warnings: warnings.length };
+    found.textClear = { severity, textBoxes: sources, textOverlap, errors: errors.length, warnings: warnings.length };
     found.warnings.push(...warnings);
     for (const error of errors) problems.push({ check: 'skac/text-clear', ...error });
   }
@@ -580,17 +625,32 @@ export function assetCommand(args, flags, cwd) {
   if (!action) return { ok: true, commands: USAGE, schema: 'skac.asset/1', next: 'skac asset guide' };
   if (flags['require-text-layout'] && action !== 'build') fail('--require-text-layout is for asset build', 'run skac asset build <file> --require-text-layout');
   if ((flags['rig-contract'] !== undefined || flags['require-rig']) && action !== 'build') fail('--rig-contract and --require-rig are for asset build', 'run skac asset build <file> --rig-contract=rig.json');
+  if (flags['audio-timeline'] !== undefined && !['preview', 'video'].includes(action)) {
+    fail('--audio-timeline is for asset preview or video', 'run skac asset preview <file> --audio-timeline=cues.json, or export with a named embedded resource');
+  }
+  if ((flags.audio !== undefined || flags['audio-file'] !== undefined) && action !== 'video') {
+    fail('--audio, --audio-file and --duration-ms are for asset video', 'run skac asset video <file> --duration-ms=2000');
+  }
+  if (flags['duration-ms'] !== undefined && !['video', 'preview'].includes(action)) {
+    fail('--duration-ms is for asset video or preview', 'run skac asset preview <file> --duration-ms=2000');
+  }
   if (flags['text-layout'] && !['check', 'build'].includes(action)) fail('--text-layout is for asset check', 'run skac asset check <file> --text-layout');
   if (flags.strict && !['check', 'audit', 'build'].includes(action)) fail('--strict is for asset check or audit', 'run skac asset check <file> --strict');
   if (flags.fonts !== undefined && !['pack', 'build'].includes(action)) {
     fail('--fonts=host is for asset pack', 'use it to omit embedded fonts from an asset that uses font slots');
   }
   if (flags.fonts !== undefined && flags.fonts !== 'host') fail('unknown font export option', 'use --fonts=host or omit --fonts to keep the authored fallbacks');
-  if (flags.font?.length && !['preview', 'frame', 'storyboard', 'audit', 'build', 'cost', 'check', 'pack', 'trace'].includes(action)) {
+  if (flags.font?.length && !['preview', 'frame', 'storyboard', 'audit', 'build', 'cost', 'check', 'pack', 'trace', 'video'].includes(action)) {
     fail('--font is not supported by this asset command', 'supply --font=slot=path/to/font.ttf');
   }
   if (action === 'sample') return sample(input, output, cwd, flags.force);
   if (action === 'guide' && !output) {
+    if (flags.search !== undefined) {
+      if (input || typeof flags.search !== 'string' || !flags.search.trim()) {
+        fail('use a guide topic or search terms, not both', 'run skac asset guide --search="video export"');
+      }
+      return searchAssetGuides(flags.search);
+    }
     const guide = assetGuide(input);
     if (!guide) fail(`unknown asset guide "${input}"`, 'run skac asset guide to list topics');
     return guide;
@@ -598,7 +658,7 @@ export function assetCommand(args, flags, cwd) {
   if (action === 'image' && input && !output) return embedImage(resolve(cwd, input), flags.size);
   if (action === 'resource' && input && !output) return embedResource(resolve(cwd, input));
   if (action === 'migrate' && input && !output) return migrateAsset(input, flags, cwd);
-  if (!['check', 'trace', 'frame', 'storyboard', 'audit', 'build', 'cost', 'pack', 'unpack', 'types', 'preview'].includes(action) || !input || output) {
+  if (!['check', 'trace', 'frame', 'storyboard', 'audit', 'build', 'cost', 'pack', 'unpack', 'types', 'preview', 'video'].includes(action) || !input || output) {
     fail('invalid asset command', 'run skac asset for the command list');
   }
   const path = resolve(cwd, input);
@@ -680,7 +740,7 @@ async function buildAsset(input, path, flags, cwd) {
     stage = mkdtempSync(join(dirname(destination), '.skac-build-'));
     const packed = join(stage, 'asset.skmotion');
     const sheet = join(stage, 'storyboard.png');
-    const pack = await assetAction('pack', input, path, { ...flags, out: packed, format: flags.format ?? 'binary' }, cwd, snapshot);
+    const pack = await assetAction('pack', input, path, { ...flags, out: packed, format: flags.format ?? 'auto', autoFallback: 'binary' }, cwd, snapshot);
     const packedSource = readAsset(packed, false);
     let textLayout;
     if (flags['require-text-layout']) {
@@ -722,7 +782,7 @@ async function buildAsset(input, path, flags, cwd) {
       ...(rig && { rig }), ...(textLayout && { textLayout }), ...(check.chain && { causalChain: check.chain }),
       timing: { suspects: audit.suspects.map(({ inspectArgv, ...finding }) => finding) },
       artifacts: {
-        pack: { name: 'asset.skmotion', bytes: pack.bytes, sha256: sha256(packed) },
+        pack: { name: 'asset.skmotion', bytes: pack.bytes, sha256: sha256(packed), ...(pack.requiresCompactReader && { format: pack.format, trackSavingsBytes: pack.trackSavingsBytes, requiresCompactReader: true }) },
         storyboard: { name: 'storyboard.png', sha256: sha256(sheet), frames: paint.tiles.length },
       },
     };
@@ -773,7 +833,10 @@ function assetAction(action, input, path, flags, cwd, { file, source, binary, bo
     // The placement checks judge the authored source; a packed .skmotion has no ids, landings or allowances left to read.
     const authoring = !binary && extname(path).toLowerCase() !== '.skmotion';
     const textRules = severities['skac/text-clear'] !== 'off' || severities['skac/text-in-plate'] !== 'off';
-    const clear = authoring && (Boolean(authored?.landings.length) || (textRules && runtime.assetTextNodes(asset.artboard.nodes).length > 0));
+    const dataLayout = (nodes) => nodes.some((node) => (node.kind === 'group' && (node.row?.wrap || node.repeat || dataLayout(node.children)))
+      || (node.kind === 'mesh' && Object.values(node.pins ?? {}).some((pin) => pin.children && dataLayout(pin.children))));
+    const clear = authoring && (Boolean(authored?.landings.length) || dataLayout(asset.artboard.nodes)
+      || (textRules && runtime.assetTextNodes(asset.artboard.nodes).length > 0));
     // skac/causal-chain reads the clip's keys, not a trace; its findings join the placement checks' or fail on their own.
     const chained = { problems: [] };
     if (authoring && authored?.chain && severities['skac/causal-chain'] !== 'off') {
@@ -797,7 +860,7 @@ function assetAction(action, input, path, flags, cwd, { file, source, binary, bo
         measureTextExtents(runtime.resolveAssetFonts(visual, hostFonts), runtime.assetTextSamples(visual, rows)),
         measureImageInk(visual.images, visual.imageSlots),
       ]).then(([extents, imageInk]) => {
-        const found = placement(runtime, visual, rows, viewport, { extents, imageInk }, authored, severities, path, chained);
+        const found = placement(runtime, visual, rows, viewport, { extents, imageInk }, authored, severities, path, chained, Boolean(flags.strict || authored?.strict));
         return checkRest({ ...summary, ...found, warnings: [...summary.warnings, ...found.warnings] });
       });
     }
@@ -832,15 +895,75 @@ function assetAction(action, input, path, flags, cwd, { file, source, binary, bo
       });
   }
   if (action === 'trace') return { ok: true, name: asset.name, trace: trace(asset, flags) };
+  if (action === 'video') {
+    if (flags.trace !== undefined) fail('--trace does not set the asset video clock', 'use --duration-ms and --fps; sample an individual frame with asset frame');
+    const clip = namedClip(asset, flags);
+    const timelinePath = flags['audio-timeline'] === undefined ? undefined : resolve(cwd, flags['audio-timeline']);
+    const audioFile = flags['audio-file'] === undefined ? undefined : resolve(cwd, flags['audio-file']);
+    if (audioFile !== undefined && flags.audio !== undefined) {
+      fail('asset video accepts one audio source', 'use --audio or --audio-file, not both');
+    }
+    if (timelinePath && (clip || flags.commands !== undefined || flags.audio !== undefined || audioFile !== undefined)) {
+      fail('audio timeline supplies both the audio and timed machine triggers', 'omit --clip, --commands, --audio and --audio-file when using --audio-timeline');
+    }
+    const suffix = flags.artboard && isBundle ? `.${flags.artboard}` : '';
+    const destination = resolve(cwd, flags.out ?? `${stem}${suffix}.mp4`);
+    if (destination === path || destination === timelinePath || destination === audioFile || extname(destination).toLowerCase() !== '.mp4') {
+      fail('asset video output must be a separate MP4 file', 'choose a different --out path ending in .mp4');
+    }
+    if (!flags.force && existsSync(destination)) fail(`destination exists: ${destination}`, 'pick another destination or pass --force');
+    const even = (n) => Math.ceil(n / 2) * 2;
+    const size = traceViewport(flags.size) ?? { width: even(asset.artboard.width), height: even(asset.artboard.height) };
+    const duration = flags['duration-ms'] === undefined ? clip?.ms : Number(flags['duration-ms']);
+    const timing = videoTiming({ duration, fps: flags.fps === undefined ? 30 : Number(flags.fps), ...size });
+    const background = flags.background ?? '#000000';
+    if (!/^#[\da-f]{6}$/i.test(background)) fail('invalid asset video background', 'use an opaque #RRGGBB colour, like --background=#13212E');
+    const timeline = timelinePath && readPreviewAudioTimeline(timelinePath, asset, destination, { embeddedOnly: true });
+    const audioName = timeline?.resource ?? flags.audio;
+    if (audioName !== undefined && !Object.hasOwn(asset.audio ?? {}, audioName)) {
+      fail(`unknown embedded audio "${audioName}"`, 'name an audio resource on the selected board, or omit --audio for silent video');
+    }
+    const cmd = flags.commands ? parseCommands(flags.commands) : { events: [], captures: [] };
+    const events = timeline ? timeline.cues.map(({ name, ms }) => ({ name, at: ms / 1000 })) : cmd.events;
+    if (cmd.captures.length || events.length > 1000 || events.some(({ at }) => !Number.isFinite(at) || at < 0 || at * 1000 > timing.times.at(-1))) {
+      fail('asset video command falls outside its sampled frames', 'use up to 1000 input events, no screenshots, and leave a frame after the last cue');
+    }
+    const rows = clip ? sampleClip(asset, clip, flags, timing.times)
+      : (() => {
+        try { return assetRuntime().traceAsset(asset, timing.times, events, Boolean(flags.reduced), size); }
+        catch (error) { fail(error.message, 'run skac asset check <file> to inspect supported inputs'); }
+      })();
+    const visual = binary || extname(path).toLowerCase() === '.skmotion' ? asset : applyDefaultFont(asset);
+    const { fonts, warnings } = previewFonts(assetRuntime().resolveAssetFonts(visual, hostFonts));
+    const drawn = { ...visual, fonts };
+    return (visual.imageInk ? Promise.resolve(drawn) : addRowImageInk(drawn))
+      .then((board) => renderAssetVideo({ asset: board, rows, destination, size, audioName, audioFile, timing, background, force: flags.force }))
+      .then(({ bytes, audio, rendering }) => ({
+        ok: true, file: destination, source: path, name: asset.name, format: 'mp4', renderer: 'canvaskit',
+        codec: 'h264', ...size, fps: timing.fps, frames: timing.frames, durationMs: timing.durationMs, bytes, audio, rendering,
+        ...bundleInfo, ...(warnings.length && { warnings }),
+      }));
+  }
   if (action === 'preview') {
     const size = flags.size === undefined ? [asset.artboard.width, asset.artboard.height] : dimensions(flags.size);
     if (!size) fail('invalid preview size', 'use two dimensions from 1 to 4096, like --size=360x640');
     const suffix = flags.artboard && isBundle ? `.${flags.artboard}` : '';
     const destination = resolve(cwd, flags.out ?? `${stem}${suffix}.preview.html`);
     if (destination === path) fail('preview output is the same file', 'use a different --out path');
-    const { warnings } = previewFonts(assetRuntime().resolveAssetFonts(asset, hostFonts));
-    writeOutput(destination, previewHTML(source, size, Boolean(flags.reduced), flags.artboard, hostFonts), flags.force);
-    return { ok: true, file: destination, source: path, name: asset.name, renderer: 'svg', ...bundleInfo, ...(warnings.length && { warnings }) };
+    const { warnings: fontWarnings } = previewFonts(assetRuntime().resolveAssetFonts(asset, hostFonts));
+    const warnings = svgTextWarnings(asset, fontWarnings);
+    const duration = flags['duration-ms'] === undefined ? undefined : Number(flags['duration-ms']);
+    if (duration !== undefined && (!Number.isInteger(duration) || duration < 1 || duration > 60000)) {
+      fail('invalid asset preview duration', 'use whole milliseconds from 1 to 60000');
+    }
+    if (duration !== undefined && flags['audio-timeline'] !== undefined) {
+      fail('audio sets the preview duration', 'omit --duration-ms when using --audio-timeline');
+    }
+    const timelinePath = flags['audio-timeline'] === undefined ? undefined : resolve(cwd, flags['audio-timeline']);
+    if (destination === timelinePath) fail('preview would overwrite its audio timeline', 'use a different --out path');
+    const timeline = timelinePath && readPreviewAudioTimeline(timelinePath, asset, destination);
+    writeOutput(destination, previewHTML(source, size, Boolean(flags.reduced), flags.artboard, hostFonts, timeline, duration), flags.force);
+    return { ok: true, file: destination, source: path, name: asset.name, renderer: 'svg', ...(duration !== undefined && { durationMs: duration }), ...(timeline && { audioTimeline: { clock: 'media', source: timeline.resource ? 'asset' : timeline.local ? 'embedded' : 'https', cues: timeline.cues.length } }), ...bundleInfo, ...(warnings.length && { warnings }) };
   }
   if (action === 'types') {
     const suffix = flags.artboard && isBundle ? `.${flags.artboard}` : '';
@@ -1019,12 +1142,13 @@ function assetAction(action, input, path, flags, cwd, { file, source, binary, bo
       });
     }
     writeOutput(destination, assetRuntime().assetSVG({ ...visual, fonts }, row.channels, size, row.values), flags.force);
-    return { ok: true, name: asset.name, file: destination, t_ms: row.t_ms, states: row.states, ...(warnings.length && { warnings }) };
+    const svgWarnings = svgTextWarnings(asset, warnings);
+    return { ok: true, name: asset.name, file: destination, t_ms: row.t_ms, states: row.states, renderer: 'svg', ...(svgWarnings.length && { warnings: svgWarnings }) };
   }
   const destination = resolve(cwd, flags.out ?? `${stem}.skmotion`);
   if (destination === path) fail('source and destination are the same file', 'choose another path with --out');
-  const format = flags.format ?? 'json';
-  if (format !== 'json' && format !== 'binary') fail('unknown asset format', 'choose --format=json or --format=binary');
+  const format = flags.format ?? 'auto';
+  if (!['auto', 'json', 'binary', 'compact'].includes(format)) fail('unknown asset format', 'choose --format=auto, --format=json, --format=binary or --format=compact');
   const pruned = isBundle ? {
     ...file, artboards: Object.fromEntries(Object.entries(file.artboards).map(([name, artboard]) => [name, packArtboard(artboard)])),
   } : packArtboard(asset);
@@ -1062,26 +1186,54 @@ function writePack(pruned, { destination, format, flags, bundleInfo }) {
   const limit = assetRuntime().MAX_ASSET_BYTES;
   let packed;
   let sizeBreakdown;
-  if (format === 'binary') {
-    try {
-      ({ data: packed, sizeBreakdown } = assetRuntime().encodeBinaryAsset(packedFile, (text) => Buffer.from(text, 'utf8'), limit));
-      // Inspect with the same decoder as the preview and app.
-      assetRuntime().parseAssetFile(packed);
-    } catch (error) {
-      const details = error.sizeBreakdown ? { bytes: error.bytes, sizeBreakdown: error.sizeBreakdown } : undefined;
-      fail(error.message, 'check embedded resources and pack again', details);
+  let trackSavingsBytes = 0;
+  let encoded;
+  const runtime = assetRuntime();
+  const encode = (compact) => runtime.encodeBinaryAsset(packedFile, (text) => Buffer.from(text, 'utf8'), limit, compact);
+  try {
+    if (format === 'auto') {
+      let candidate;
+      try {
+        candidate = encode(true);
+      } catch (error) {
+        // The header can push an otherwise valid JSON pack over the limit. Preserve that old path.
+        if (!error.sizeBreakdown || flags.autoFallback === 'binary' || jsonAssetSize(packedFile).bytes > limit) throw error;
+        format = 'json';
+      }
+      if (candidate) {
+        const plainBinaryFits = candidate.data.length + candidate.trackSavingsBytes <= limit;
+        if (candidate.trackSavingsBytes >= 256 || !plainBinaryFits) {
+          format = 'compact';
+          encoded = candidate;
+        } else if (flags.autoFallback !== 'binary' && jsonAssetSize(packedFile).bytes <= limit) {
+          // Small packs keep the historical pack format instead of requiring a newer reader for a negligible win.
+          format = 'json';
+        } else {
+          format = 'binary';
+          if (!candidate.trackSavingsBytes) encoded = candidate;
+        }
+      }
     }
-  } else {
-    const size = jsonAssetSize(packedFile);
-    if (size.bytes > limit) fail('packed asset exceeds 1 MiB', 'reduce embedded resources or pack with --format=binary', size);
-    sizeBreakdown = size.sizeBreakdown;
-    const json = JSON.stringify(packedFile);
-    assetRuntime().parseAssetFile(json);
-    packed = size.bytes < limit ? `${json}\n` : json;
-    if (size.bytes < limit) sizeBreakdown.scene++;
+    if (format !== 'json') {
+      ({ data: packed, sizeBreakdown, trackSavingsBytes } = encoded ?? encode(format === 'compact'));
+      format = trackSavingsBytes ? 'compact' : 'binary';
+      runtime.parseAssetFile(packed);
+    } else {
+      const size = jsonAssetSize(packedFile);
+      if (size.bytes > limit) fail('packed asset exceeds 1 MiB', 'reduce embedded resources or omit --format to try automatic compact packing', size);
+      sizeBreakdown = size.sizeBreakdown;
+      const json = JSON.stringify(packedFile);
+      runtime.parseAssetFile(json);
+      packed = size.bytes < limit ? `${json}\n` : json;
+      if (size.bytes < limit) sizeBreakdown.scene++;
+    }
+  } catch (error) {
+    if (error instanceof CliError) throw error;
+    const details = error.sizeBreakdown ? { bytes: error.bytes, sizeBreakdown: error.sizeBreakdown } : undefined;
+    fail(error.message, 'check embedded resources and pack again', details);
   }
   writeOutput(destination, packed, flags.force);
-  return { ok: true, file: destination, bytes: Buffer.byteLength(packed), sizeBreakdown, format,
+  return { ok: true, file: destination, bytes: Buffer.byteLength(packed), sizeBreakdown, format, ...(trackSavingsBytes && { trackSavingsBytes, requiresCompactReader: true }),
     ...describe(assetRuntime().selectArtboard(packedFile, flags.artboard)), ...bundleInfo,
     next: 'skac asset preview <file.skmotion>',
   };

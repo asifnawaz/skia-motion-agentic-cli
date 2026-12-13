@@ -7,7 +7,8 @@
     "trackSampler": "cpp-indexed",
     "nativeBinding": "manual-jsi",
     "webBinding": "wasm-indexed",
-    "typescriptSamplerFallback": false
+    "typescriptSamplerFallback": false,
+    "assetContainers": ["json", "skmo-v1", "skmo-v1-compact-tracks"]
   },
   "main": "./runtime/mobile.tsx",
   "types": "./runtime/mobile.tsx",
@@ -15,7 +16,8 @@
     ".": "./runtime/mobile.tsx",
     "./machine": "./runtime/index.ts",
     "./expo": { "browser": "./runtime/expo.web.ts", "default": "./runtime/expo.ts" },
-    "./expo-audio": "./runtime/expo-audio.ts"
+    "./expo-audio": "./runtime/expo-audio.ts",
+    "./audio-timeline": "./runtime/audio-timeline.ts"
   },
   "peerDependencies": {
     "expo-asset": ">=12",
@@ -42,11 +44,14 @@
     "runtime/asset-mesh.ts",
     "runtime/asset-unicode.ts",
     "runtime/asset-roll.ts",
+    "runtime/asset-repeat.ts",
+    "runtime/asset-words.ts",
     "runtime/asset.ts",
     "runtime/base64.ts",
     "runtime/expo.ts",
     "runtime/expo.web.ts",
     "runtime/expo-audio.ts",
+    "runtime/audio-timeline.ts",
     "runtime/index.ts",
     "runtime/machine-schema.d.ts",
     "runtime/machine-schema.js",

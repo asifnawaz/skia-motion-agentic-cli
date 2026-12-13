@@ -88,10 +88,18 @@ export function skiaShim(ck, fallbackFont) {
           textDirection: style.textDirection, textAlign: style.textAlign, maxLines: style.maxLines, ellipsis: style.ellipsis,
         }), fonts.native);
         return {
-          pushStyle: (text) => builder.pushStyle(new ck.TextStyle({
-            color: text.color, fontSize: text.fontSize, fontFamilies: [...(text.fontFamilies ?? []), FALLBACK_FAMILY],
-            ...(text.fontFeatures && { fontFeatures: text.fontFeatures }),
-          })),
+          pushStyle(text, foreground) {
+            const style = new ck.TextStyle({
+              color: text.color, fontSize: text.fontSize, fontFamilies: [...(text.fontFamilies ?? []), FALLBACK_FAMILY],
+              ...(text.fontFeatures && { fontFeatures: text.fontFeatures }),
+            });
+            if (!foreground) return builder.pushStyle(style);
+            const transparent = new ck.Paint();
+            try {
+              transparent.setColor(ck.TRANSPARENT);
+              builder.pushPaintStyle(style, foreground, transparent);
+            } finally { transparent.delete(); }
+          },
           addText: (text) => builder.addText(text),
           pop: () => builder.pop(),
           build: () => paragraph(builder.build()),
@@ -103,6 +111,7 @@ export function skiaShim(ck, fallbackFont) {
     Paint: () => new ck.Paint(),
     Color: (color) => ck.parseColorString(color),
     Shader: {
+      MakeLinearGradient: (start, end, colors, positions, mode) => ck.Shader.MakeLinearGradient(point(start), point(end), colors, positions, mode),
       MakeRadialGradient: (center, radius, colors, positions, mode) => ck.Shader.MakeRadialGradient(point(center), radius, colors, positions, mode),
     },
     MaskFilter: { MakeBlur: (style, sigma, respectCTM) => ck.MaskFilter.MakeBlur(style, sigma, respectCTM) },
@@ -192,7 +201,7 @@ export async function measureAssetFrames(asset, rows, size) {
   if (!surface) throw new Error('CanvasKit could not make a raster surface');
   const canvas = surface.getCanvas();
   const frame = (row) => {
-    const text = Object.fromEntries(Object.entries(row.values).filter(([, value]) => typeof value === 'string'));
+    const text = Object.fromEntries(Object.entries(row.values).filter(([, value]) => typeof value === 'string' || typeof value === 'number'));
     canvas.clear(ck.TRANSPARENT);
     const start = performance.now();
     drawAsset(canvas, drawing, row.channels, size.width, size.height, images, text);
@@ -234,7 +243,7 @@ export async function renderAssetPNG(asset, channels, values, size, background) 
   if (!surface) throw new Error('CanvasKit could not make a raster surface');
   const canvas = surface.getCanvas();
   canvas.clear(background ? ck.parseColorString(background) : ck.TRANSPARENT);
-  const text = Object.fromEntries(Object.entries(values).filter(([, value]) => typeof value === 'string'));
+  const text = Object.fromEntries(Object.entries(values).filter(([, value]) => typeof value === 'string' || typeof value === 'number'));
   drawAsset(canvas, drawing, channels, size.width, size.height, images, text);
   surface.flush();
   const image = surface.makeImageSnapshot();
@@ -282,7 +291,7 @@ export async function renderAssetStoryboard(asset, rows, tiles, sheet, backgroun
           canvas.drawRect(cell, paint);
         }
         const row = rows[i];
-        const text = Object.fromEntries(Object.entries(row.values).filter(([, value]) => typeof value === 'string'));
+        const text = Object.fromEntries(Object.entries(row.values).filter(([, value]) => typeof value === 'string' || typeof value === 'number'));
         drawAsset(canvas, drawing, row.channels, width, height, images, text);
       } finally {
         canvas.restore();
@@ -302,8 +311,8 @@ export async function renderAssetStoryboard(asset, rows, tiles, sheet, backgroun
   }
 }
 
-/** One prepared raster surface per rig part. Reads only the requested pixel patch for seam verification. */
-export async function openAssetRaster(asset, size) {
+/** Shared raster surface: render whole frames or read just the patch a pixel check needs. */
+export async function openAssetRaster(asset, size, { background, reuseReadback = false } = {}) {
   const { ck, decodeAssetImages, prepareAssetDrawing, drawAsset } = await drawModule();
   const { fontSlots: _resolved, ...resolved } = asset;
   const images = decodeAssetImages(resolved);
@@ -311,20 +320,25 @@ export async function openAssetRaster(asset, size) {
   const surface = ck.MakeSurface(size.width, size.height);
   if (!surface) throw new Error('CanvasKit could not make a rig raster surface');
   const canvas = surface.getCanvas();
+  const clear = background ? ck.parseColorString(background) : ck.TRANSPARENT;
+  let readback;
   return {
     pixels(channels, values, { x = 0, y = 0, width = size.width, height = size.height } = {}) {
-      canvas.clear(ck.TRANSPARENT);
-      const strings = Object.fromEntries(Object.entries(values).filter(([, v]) => typeof v === 'string'));
+      canvas.clear(clear);
+      const strings = Object.fromEntries(Object.entries(values).filter(([, v]) => typeof v === 'string' || typeof v === 'number'));
       drawAsset(canvas, drawing, channels, size.width, size.height, images, strings);
       surface.flush();
+      const pooled = reuseReadback && x === 0 && y === 0 && width === size.width && height === size.height;
+      if (pooled) readback ??= ck.Malloc(Uint8Array, width * height * 4);
       const result = canvas.readPixels(x, y, {
         width, height, colorType: ck.ColorType.RGBA_8888,
         alphaType: ck.AlphaType.Premul, colorSpace: ck.ColorSpace.SRGB,
-      });
+      }, pooled ? readback : undefined, pooled ? width * 4 : undefined);
       if (!result) throw new Error('CanvasKit could not read rig pixels');
       return result;
     },
     close() {
+      if (readback) ck.Free(readback);
       surface.delete();
       for (const image of Object.values(images)) image.delete?.();
     },

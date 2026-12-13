@@ -65,11 +65,15 @@ function readBoard(board, at) {
     if (!Array.isArray(landings) || landings.length > 256) bad(`${at}landings`, 'expected a list of up to 256 landings', 'write [{ "node": "coin", "target": "counterValue" }]');
     landings.forEach((item, i) => {
       const where = `${at}landings[${i}]`;
-      if (!record(item) || Object.keys(item).some((key) => !['node', 'target', 'at', 'tolerance', 'aim', 'clip'].includes(key))) {
-        bad(where, 'expected { node, target, at?, tolerance?, aim?, clip? }', 'at is a marker name or a time in ms; tolerance is in artboard points; aim: true writes the end keys');
+      if (!record(item) || Object.keys(item).some((key) => !['node', 'target', 'at', 'tolerance', 'aim', 'clip', 'word'].includes(key))) {
+        bad(where, 'expected { node, target, at?, tolerance?, aim?, clip?, word? }', 'at is a marker name or a time in ms; tolerance is in artboard points; aim: true writes the end keys');
       }
       const landing = { node: node(item.node, `${where}.node`), target: node(item.target, `${where}.target`), tolerance: item.tolerance ?? 0 };
       if (typeof landing.tolerance !== 'number' || !(landing.tolerance >= 0)) bad(`${where}.tolerance`, 'expected a number of points, 0 or more', 'leave it out for 0');
+      if (item.word !== undefined) {
+        if (!Number.isSafeInteger(item.word) || item.word < 0) bad(`${where}.word`, 'expected a zero-based word index', 'number the words in logical reading order, and set wordAnchors: true on the target text');
+        landing.word = item.word;
+      }
       if (item.at !== undefined) {
         if (!(typeof item.at === 'number' && item.at >= 0) && !(typeof item.at === 'string' && IDENTIFIER.test(item.at))) {
           bad(`${where}.at`, 'expected a marker name or a time in ms', 'leave it out to judge the node where it comes to rest');
@@ -93,9 +97,9 @@ function readBoard(board, at) {
     allowOverlap.forEach((item, i) => {
       const where = `${at}allowOverlap[${i}]`;
       if (!record(item) || !Array.isArray(item.nodes) || item.nodes.length !== 2 || Object.keys(item).some((key) => !['nodes', 'reason'].includes(key))) {
-        bad(where, 'expected { nodes: [a, b], reason }', 'name the drawn node and the text node, and why they may meet');
+        bad(where, 'expected { nodes: [a, b], reason }', 'name both nodes and why they may overlap');
       }
-      if (typeof item.reason !== 'string' || !item.reason.trim()) bad(`${where}.reason`, 'expected a reason', 'say why this piece may touch the text');
+      if (typeof item.reason !== 'string' || !item.reason.trim()) bad(`${where}.reason`, 'expected a reason', 'say why these nodes may overlap');
       meta.allowOverlap.push({ nodes: item.nodes.map((name, k) => node(name, `${where}.nodes[${k}]`)), reason: item.reason });
     });
   }
@@ -169,10 +173,78 @@ export function nodeName(where, names) {
   return owner ? `${names.get(owner)} (${where})` : where;
 }
 
+/** Text vs text is only judged from measured ink, never from declared paragraph widths. */
+const MIN_TEXT_OVERLAP_PT = 0.5;
+function textOverlaps(rows, { names, ok }) {
+  const measured = new Set();
+  const unmeasured = new Set();
+  const hits = new Map();
+  const still = (i, a, b) => {
+    if (i === rows.length - 1) return true;
+    const t = rows[i].t_ms;
+    if (!a.centre || !b.centre || t - rows[0].t_ms < REST_MS) return false;
+    for (let j = i - 1; j >= 0 && t - rows[j].t_ms <= REST_MS; j--) {
+      for (const entry of [a, b]) {
+        const before = rows[j].entries.get(entry.where)?.centre;
+        if (!before || Math.hypot(entry.centre.x - before.x, entry.centre.y - before.y) > 0.5) return false;
+      }
+    }
+    return true;
+  };
+  for (const [i, { t_ms, entries }] of rows.entries()) {
+    const active = [];
+    for (const entry of entries.values()) {
+      if (!entry.text || !entry.box || entry.box[2] <= entry.box[0] || entry.box[3] <= entry.box[1]) continue;
+      if (entry.text.source === 'layout') {
+        measured.add(entry.where);
+        active.push(entry);
+      } else unmeasured.add(entry.where);
+    }
+    // Only compare candidates whose ink boxes share horizontal space at this sample.
+    active.sort((a, b) => a.box[0] - b.box[0]);
+    for (let j = 0; j < active.length; j++) {
+      const a = active[j];
+      for (let k = j + 1; k < active.length; k++) {
+        const b = active[k];
+        if (b.box[0] + MIN_TEXT_OVERLAP_PT >= a.box[2]) break;
+        const width = Math.min(a.box[2], b.box[2]) - b.box[0];
+        const height = Math.min(a.box[3], b.box[3]) - Math.max(a.box[1], b.box[1]);
+        const depth = Math.min(width, height);
+        if (depth <= MIN_TEXT_OVERLAP_PT || ok(a.where, b.where)) continue;
+        const [first, second] = a.where < b.where ? [a, b] : [b, a];
+        const key = `${first.where}|${second.where}`;
+        const past = hits.get(key) ?? {};
+        const atRest = still(i, a, b);
+        const slot = atRest ? 'rest' : 'flight';
+        if (!past[slot] || depth > past[slot].depth) past[slot] = { first, second, depth, width, height, t_ms };
+        hits.set(key, past);
+      }
+    }
+  }
+  const errors = [];
+  const warnings = [];
+  const detail = ({ first, second, depth, width, height, t_ms }, atRest) => {
+    const node = nodeName(first.where, names);
+    const text = nodeName(second.where, names);
+    return {
+      rule: 'skac/text-clear', code: atRest ? 'text-overlap' : 'text-overlap-in-flight', node, text, at_ms: t_ms,
+      nodeValue: first.text.value, textValue: second.text.value, nodeBox: first.box.map(round), textBox: second.box.map(round),
+      overlap: { width: round(width), height: round(height) }, gap: -round(depth),
+      error: `text "${first.text.value}" (${node}) overlaps text "${second.text.value}" (${text}) by ${round(depth)} pt at ${t_ms} ms ${atRest ? 'at rest' : 'in flight'}`,
+      hint: atRest ? 'separate the text or name the intentional pair in allowOverlap with a reason' : 'inspect this frame; make sure the text moves clear before it rests',
+    };
+  };
+  for (const { rest, flight } of hits.values()) {
+    if (rest) errors.push(detail(rest, true));
+    else warnings.push(detail(flight, false));
+  }
+  return { errors, warnings, measuredNodes: measured.size, unmeasured: [...unmeasured].map((where) => nodeName(where, names)) };
+}
+
 /**
  * skac/text-clear: no drawn piece comes within 4 points of a text's box while both hold still for 150 ms or more, or on the last frame.
  * Holding still means neither centre moved in that time, so a glow or ring that pulses in place is at rest. In flight a piece within 4
- * points is a warning.
+ * points is a warning. Measured text ink boxes also must not overlap; text in flight only warns.
  * The text's own plate (`isPlate(piece, text)`: a filled, unfeathered round rect drawn behind it, a row's plate, or the one its `plate`
  * names) is not judged while it holds the whole text box; any other piece is, however large, so a glow or burst over a text counts. An
  * icon beside a text on one row (`icons`: images and the shapes a row places; their heights overlap by more than half, their ink does
@@ -261,8 +333,16 @@ export function textClearance(rows, { ids = new Map(), names, allow = [], reacts
       }
     }
   }
-  if (severity === 'warn') return { errors: [], warnings: [...errors.map((e) => ({ ...e, code: 'text-clear' })), ...warnings] };
-  return { errors, warnings };
+  const overlap = textOverlaps(rows, { names, ok });
+  const textOverlap = {
+    measuredNodes: overlap.measuredNodes, unmeasured: overlap.unmeasured,
+    errors: severity === 'warn' ? 0 : overlap.errors.length,
+    warnings: overlap.warnings.length + (severity === 'warn' ? overlap.errors.length : 0),
+  };
+  errors.push(...overlap.errors);
+  warnings.push(...overlap.warnings);
+  if (severity === 'warn') return { errors: [], warnings: [...errors.map((e) => ({ code: 'text-clear', ...e })), ...warnings], textOverlap };
+  return { errors, warnings, textOverlap };
 }
 
 const centre = (box) => ({ x: (box[0] + box[2]) / 2, y: (box[1] + box[3]) / 2 });
@@ -347,7 +427,12 @@ export function measureLandings(rows, landings, ids, names, asset) {
     }
     const row = rows[index];
     const node = row.entries.get(nodeAt)?.box;
-    const target = row.entries.get(targetAt)?.box;
+    const targetEntry = row.entries.get(targetAt);
+    const target = landing.word === undefined ? targetEntry?.box : targetEntry?.box && targetEntry.text?.words?.[landing.word];
+    if (landing.word !== undefined && !target) return {
+      ...landing, t_ms: row.t_ms, problem: `${landing.target} word ${landing.word} has no visible measured bounds`,
+      hint: 'set wordAnchors: true and use an embedded font or --font; check the word index, clipping and line budget',
+    };
     if (!node) return { ...landing, t_ms: row.t_ms, problem: `${landing.node} draws nothing at ${row.t_ms} ms`, hint: 'check its opacity and scale at the landing time' };
     if (!target) return { ...landing, t_ms: row.t_ms, problem: `${landing.target} draws nothing at ${row.t_ms} ms`, hint: 'the target must be on screen when the node lands' };
     const { x, y } = centre(node);

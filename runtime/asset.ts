@@ -1,3 +1,5 @@
+import { MAX_REPEAT_DRIFT_COUNT, MAX_REPEATED_NODES, type AssetRepeat } from './asset-repeat';
+import type { RowWrap } from './asset-ink';
 import { validateMachine } from './machine-schema.js';
 import type { Machine, StateEntry } from '../templates/motion/machine';
 import type { AssetAnchor } from './asset-layout';
@@ -28,7 +30,9 @@ export type PathCommand =
   | readonly [op: 'C', control1X: Scalar, control1Y: Scalar, control2X: Scalar, control2Y: Scalar, x: Scalar, y: Scalar]
   | readonly [op: 'Z'];
 export type AssetColor = string | { palette: string };
-type Shade = AssetColor | { kind: 'radial'; x: Scalar; y: Scalar; radius: Scalar; colors: readonly [string, string] };
+type GradientStops = { colors: readonly string[]; positions?: readonly number[] };
+export type LinearGradient<T extends Scalar = Scalar> = { kind: 'linear'; x1: T; y1: T; x2: T; y2: T } & GradientStops;
+type Shade = AssetColor | LinearGradient | ({ kind: 'radial'; x: Scalar; y: Scalar; radius: Scalar } & GradientStops);
 export type AssetStroke = {
   color: AssetColor; width: Scalar;
   cap?: 'butt' | 'round' | 'square'; join?: 'miter' | 'round' | 'bevel';
@@ -43,17 +47,20 @@ export type AssetStroke = {
  */
 export type AssetRow = {
   gap: number; align?: 'start' | 'center' | 'end'; direction?: 'ltr' | 'rtl';
+  wrap?: RowWrap;
   plate?: { padding: readonly [number, number]; radius?: number; fill: AssetColor; stroke?: { color: AssetColor; width: number }; widest?: string };
 };
+export type AssetBlend = 'screen' | 'plus' | 'multiply' | 'overlay';
 type Group = {
-  kind: 'group'; x?: Scalar; y?: Scalar; scaleX?: Scalar; scaleY?: Scalar; rotation?: Scalar;
+  kind: 'group'; opacity?: Scalar; blend?: AssetBlend; blur?: Scalar; x?: Scalar; y?: Scalar; scaleX?: Scalar; scaleY?: Scalar; rotation?: Scalar;
   anchor?: AssetAnchor;
   clip?: readonly PathCommand[];
   points?: Readonly<Record<string, { x: Scalar; y: Scalar }>>;
   row?: AssetRow;
+  repeat?: AssetRepeat;
   children: readonly AssetNode[];
 };
-type Shape = { opacity?: Scalar; feather?: Scalar } & (
+type Shape = { opacity?: Scalar; feather?: Scalar; blend?: AssetBlend } & (
   | { kind: 'ellipse'; x: Scalar; y: Scalar; width: Scalar; height: Scalar; fill: Shade }
   | { kind: 'roundRect'; x: Scalar; y: Scalar; width: Scalar; height: Scalar; radius: Scalar; fill: Shade }
   | { kind: 'path'; commands: readonly PathCommand[]; fill?: Shade; stroke?: AssetStroke }
@@ -67,9 +74,19 @@ type ImageNode = {
 export type BoundText = string | { value: string };
 type FontFeature = { name: string; value: number };
 export type AssetTextNode = {
-  kind: 'text'; text: BoundText; x: Scalar; y: Scalar; width: number; fontSize: number; fill: string;
+  kind: 'text'; opacity?: Scalar; text: BoundText; x: Scalar; y: Scalar; width: number; fontSize: number; fill: string;
   fonts?: readonly string[]; direction?: 'ltr' | 'rtl'; align?: 'start' | 'center' | 'end'; maxLines?: number;
   fontFeatures?: readonly FontFeature[];
+  /** Stop at this readable minimum when shrinking to the line budget. */
+  minFontSize?: number;
+  /** Expose the measured positions of whitespace-separated logical words to authoring checks. */
+  wordAnchors?: true;
+  /** An optional fixed-coordinate foreground gradient, in paragraph-local points. */
+  gradient?: LinearGradient<number>;
+  /** One blurred, offset copy of the shaped text, painted beneath the original. */
+  glow?: { color: string; sigma: Scalar; opacity?: Scalar; x?: Scalar; y?: Scalar };
+  /** Draw a background behind one shaped word without splitting the paragraph. A channel must hold integer word indices. */
+  wordMark?: { word: Scalar; fill: string; opacity?: Scalar };
   /** Roll the number from another string value to this one as `progress` (a channel) runs 0 to 1; see asset-roll.ts. */
   roll?: { progress: string; from: string; ease?: 'out' | 'linear' };
 };
@@ -203,6 +220,27 @@ function color(value: unknown, at: string): void {
   if (typeof value !== 'string' || !HEX_COLOR.test(value)) invalid(at, 'expected #RRGGBB or #RRGGBBAA');
 }
 
+function checkGradientStops(fill: Record<string, unknown>, at: string): void {
+  const colors = list(fill.colors, `${at}.colors`, 16);
+  if (colors.length < 2) invalid(`${at}.colors`, 'expected 2 to 16 colors');
+  colors.forEach((item, i) => color(item, `${at}.colors[${i}]`));
+  if (fill.positions !== undefined) {
+    const positions = list(fill.positions, `${at}.positions`, 16);
+    if (positions.length !== colors.length) invalid(`${at}.positions`, 'expected one position per color');
+    let previous = 0;
+    for (const [i, value] of positions.entries()) {
+      previous = number(value, `${at}.positions[${i}]`, previous, 1);
+    }
+  }
+}
+
+function checkLinearGradient(value: unknown, at: string, channels: Record<string, unknown>): void {
+  const fill = record(value, at, ['kind', 'x1', 'y1', 'x2', 'y2', 'colors', 'positions']);
+  if (fill.kind !== 'linear') invalid(`${at}.kind`, 'expected linear');
+  for (const key of ['x1', 'y1', 'x2', 'y2']) scalar(fill[key], `${at}.${key}`, channels);
+  checkGradientStops(fill, at);
+}
+
 function checkPath(value: unknown, at: string, channels: Record<string, unknown>): void {
   const commands = list(value, at, 1024);
   if (!commands.length) invalid(at, 'a path must start with M');
@@ -224,6 +262,7 @@ type NodeValidation = {
   fonts: Record<string, unknown>;
   fontSlots: NonNullable<MotionAsset['fontSlots']>;
   values: Record<string, unknown>;
+  repeatBudget: number;
   palette: Record<string, unknown>;
 };
 
@@ -253,10 +292,16 @@ function checkStroke(value: unknown, at: string, { channels, palette }: NodeVali
 }
 
 function checkRow(value: unknown, children: unknown, at: string, { palette }: NodeValidation): void {
-  const row = record(value, at, ['gap', 'align', 'direction', 'plate']);
+  const row = record(value, at, ['gap', 'align', 'direction', 'plate', 'wrap']);
   number(row.gap, `${at}.gap`, 0, 256);
   if (row.align !== undefined && !['start', 'center', 'end'].includes(row.align as string)) invalid(`${at}.align`, 'expected start, center or end');
   if (row.direction !== undefined && row.direction !== 'ltr' && row.direction !== 'rtl') invalid(`${at}.direction`, 'expected ltr or rtl');
+  if (row.wrap !== undefined) {
+    const wrap = record(row.wrap, `${at}.wrap`, ['width', 'lineGap', 'maxLines']);
+    number(wrap.width, `${at}.wrap.width`, 1, 8192);
+    number(wrap.lineGap, `${at}.wrap.lineGap`, 0, 512);
+    if (wrap.maxLines !== undefined && !Number.isInteger(number(wrap.maxLines, `${at}.wrap.maxLines`, 1, 64))) invalid(`${at}.wrap.maxLines`, 'expected an integer');
+  }
   if (row.plate !== undefined) {
     const plate = record(row.plate, `${at}.plate`, ['padding', 'radius', 'fill', 'stroke', 'widest']);
     const bound = Array.isArray(children) && children.some((child) => (child as { kind?: unknown; text?: unknown }).kind === 'text' && typeof (child as { text?: unknown }).text !== 'string');
@@ -275,7 +320,7 @@ function checkRow(value: unknown, children: unknown, at: string, { palette }: No
       invalid(`${at}.plate.widest`, 'expected a sample of the widest value, 1 to 256 characters');
     }
   }
-  list(children, `${at.slice(0, -4)}.children`, 8).forEach((child, i) => {
+  list(children, `${at.slice(0, -4)}.children`, row.wrap ? 64 : 8).forEach((child, i) => {
     const key = `${at.slice(0, -4)}.children[${i}]`;
     const kind = (child as { kind?: unknown } | null)?.kind;
     if (!['text', 'image', 'ellipse', 'roundRect'].includes(kind as string)) invalid(key, 'a row places texts, images, ellipses and round rects');
@@ -286,6 +331,34 @@ function checkRow(value: unknown, children: unknown, at: string, { palette }: No
       invalid(`${key}.fonts`, 'a text in a row needs an embedded font or a font slot, or no fonts field for the default one');
     }
   });
+}
+
+function checkRepeat(value: unknown, children: unknown, at: string, context: NodeValidation): void {
+  const repeat = record(value, at, ['count', 'max', 'columns', 'stepX', 'stepY', 'drift']);
+  const name = identifier(record(repeat.count, `${at}.count`, ['value']).value, `${at}.count.value`);
+  if ((context.values[name] as { type?: string } | undefined)?.type !== 'number') {
+    invalid(`${at}.count.value`, 'expected a number value from machine.values');
+  }
+  const max = number(repeat.max, `${at}.max`, 1, MAX_REPEATED_NODES);
+  if (!Number.isInteger(max)) invalid(`${at}.max`, 'expected an integer');
+  const columns = number(repeat.columns, `${at}.columns`, 1, max);
+  if (!Number.isInteger(columns)) invalid(`${at}.columns`, 'expected an integer');
+  for (const step of ['stepX', 'stepY']) number(repeat[step], `${at}.${step}`, -8192, 8192);
+  if (repeat.drift !== undefined) {
+    const drift = record(repeat.drift, `${at}.drift`, ['x', 'y', 'seed']);
+    if (max > MAX_REPEAT_DRIFT_COUNT) invalid(`${at}.max`, `repeat drift supports at most ${MAX_REPEAT_DRIFT_COUNT} shapes`);
+    if (drift.x === undefined && drift.y === undefined) invalid(`${at}.drift`, 'give x or y');
+    for (const axis of ['x', 'y']) if (drift[axis] !== undefined) scalar(drift[axis], `${at}.drift.${axis}`, context.channels, -8192, 8192);
+    if (drift.seed !== undefined && !Number.isInteger(number(drift.seed, `${at}.drift.seed`, 0, 2147483647))) invalid(`${at}.drift.seed`, 'expected an integer');
+  }
+  const nodes = list(children, `${at.slice(0, -7)}.children`, 1);
+  const child = nodes[0] as { kind?: unknown; id?: unknown } | undefined;
+  if (!child || child.id !== undefined || !['ellipse', 'roundRect'].includes(child.kind as string)) {
+    invalid(at, 'repeat needs one ellipse or roundRect child without an id');
+  }
+  const left = context.repeatBudget - max;
+  if (left < 0) invalid(`${at}.max`, `artboard can repeat at most ${MAX_REPEATED_NODES} shapes in total`);
+  context.repeatBudget = left;
 }
 
 function checkText(value: unknown, at: string, values: Record<string, unknown>): void {
@@ -413,12 +486,39 @@ function checkMesh(node: Record<string, unknown>, at: string, context: NodeValid
   }
 }
 
+function checkBlend(value: unknown, at: string): void {
+  if (value !== undefined && !['screen', 'plus', 'multiply', 'overlay'].includes(value as string)) invalid(at, 'expected screen, plus, multiply or overlay');
+}
+
 function checkNode(value: unknown, at: string, context: NodeValidation, depth: number): void {
   const { channels, images, imageSlots, points } = context;
   const node = record(value, at);
   if (node.kind === 'text') {
-    record(node, at, ['kind', 'text', 'x', 'y', 'width', 'fontSize', 'fill', 'fonts', 'direction', 'align', 'maxLines', 'fontFeatures', 'roll']);
+    record(node, at, ['kind', 'text', 'opacity', 'x', 'y', 'width', 'fontSize', 'fill', 'fonts', 'direction', 'align', 'maxLines', 'fontFeatures', 'roll', 'minFontSize', 'wordAnchors', 'wordMark', 'glow', 'gradient']);
     checkText(node.text, `${at}.text`, context.values);
+    if (node.gradient !== undefined) {
+      if (node.roll) invalid(`${at}.gradient`, 'gradient is not supported on rolling numbers');
+      checkLinearGradient(node.gradient, `${at}.gradient`, {});
+    }
+    if (node.glow !== undefined) {
+      const glow = record(node.glow, `${at}.glow`, ['color', 'sigma', 'opacity', 'x', 'y']);
+      if (node.roll) invalid(`${at}.glow`, 'not supported on rolling numbers');
+      color(glow.color, `${at}.glow.color`);
+      scalar(glow.sigma, `${at}.glow.sigma`, channels, 0, MAX_FEATHER);
+      if (glow.opacity !== undefined) scalar(glow.opacity, `${at}.glow.opacity`, channels, 0, 1);
+      for (const key of ['x', 'y']) if (glow[key] !== undefined) scalar(glow[key], `${at}.glow.${key}`, channels);
+    }
+    if (node.wordAnchors !== undefined && node.wordAnchors !== true) invalid(`${at}.wordAnchors`, 'expected true or omit');
+    if ((node.wordAnchors || node.wordMark) && node.roll) invalid(at, 'word positions are not supported on rolling numbers');
+    if (node.wordMark !== undefined) {
+      const mark = record(node.wordMark, `${at}.wordMark`, ['word', 'fill', 'opacity']);
+      scalar(mark.word, `${at}.wordMark.word`, channels);
+      if (typeof mark.word === 'number' && (!Number.isSafeInteger(mark.word) || mark.word < 0)) invalid(`${at}.wordMark.word`, 'expected a zero-based word index or channel');
+      color(mark.fill, `${at}.wordMark.fill`);
+      if (mark.opacity !== undefined) scalar(mark.opacity, `${at}.wordMark.opacity`, channels);
+    }
+
+    if (node.opacity !== undefined) scalar(node.opacity, `${at}.opacity`, channels, 0, 1);
     if (node.roll !== undefined) {
       const roll = record(node.roll, `${at}.roll`, ['progress', 'from', 'ease']);
       if (roll.ease !== undefined && roll.ease !== 'out' && roll.ease !== 'linear') invalid(`${at}.roll.ease`, 'expected out (the default) or linear');
@@ -432,6 +532,10 @@ function checkNode(value: unknown, at: string, context: NodeValidation, depth: n
     scalar(node.y, `${at}.y`, channels);
     number(node.width, `${at}.width`, 1, 4096);
     number(node.fontSize, `${at}.fontSize`, 1, 512);
+    if (node.minFontSize !== undefined) {
+      number(node.minFontSize, `${at}.minFontSize`, 1, node.fontSize as number);
+      if (node.roll) invalid(`${at}.minFontSize`, 'not supported on a rolling number; use a fixed font size');
+    }
     color(node.fill, `${at}.fill`);
     if (node.fonts !== undefined) list(node.fonts, `${at}.fonts`, 8).forEach((name, i) => {
       if (typeof name !== 'string' || (!Object.hasOwn(context.fonts, name) && !Object.hasOwn(context.fontSlots, name))) {
@@ -462,8 +566,15 @@ function checkNode(value: unknown, at: string, context: NodeValidation, depth: n
   }
   if (node.kind === 'group') {
     knownNodes(node.children);
-    record(node, at, ['kind', 'children', 'x', 'y', 'scaleX', 'scaleY', 'rotation', 'anchor', 'clip', 'points', 'row']);
+    record(node, at, ['kind', 'children', 'opacity', 'x', 'y', 'scaleX', 'scaleY', 'rotation', 'anchor', 'clip', 'points', 'row', 'repeat', 'blend', 'blur']);
+    if (node.opacity !== undefined) scalar(node.opacity, `${at}.opacity`, channels, 0, 1);
+    checkBlend(node.blend, `${at}.blend`);
+    if (node.blur !== undefined) scalar(node.blur, `${at}.blur`, channels, 0, MAX_FEATHER);
     if (node.row !== undefined) checkRow(node.row, node.children, `${at}.row`, context);
+    if (node.repeat !== undefined) {
+      if (node.row || node.points) invalid(`${at}.repeat`, 'repeat cannot be combined with row or points');
+      checkRepeat(node.repeat, node.children, `${at}.repeat`, context);
+    }
     for (const key of ['x', 'y', 'scaleX', 'scaleY', 'rotation']) {
       if (node[key] !== undefined) scalar(node[key], `${at}.${key}`, channels);
     }
@@ -506,11 +617,11 @@ function checkNode(value: unknown, at: string, context: NodeValidation, depth: n
     return;
   }
   if (node.kind === 'path') {
-    record(node, at, ['kind', 'fill', 'opacity', 'feather', 'commands', 'stroke']);
+    record(node, at, ['kind', 'fill', 'opacity', 'feather', 'blend', 'commands', 'stroke']);
     checkPath(node.commands, `${at}.commands`, channels);
     if (node.stroke !== undefined) checkStroke(node.stroke, `${at}.stroke`, context);
   } else if (node.kind === 'ellipse' || node.kind === 'roundRect') {
-    const keys = ['kind', 'fill', 'opacity', 'feather', 'x', 'y', 'width', 'height'];
+    const keys = ['kind', 'fill', 'opacity', 'feather', 'blend', 'x', 'y', 'width', 'height'];
     if (node.kind === 'roundRect') keys.push('radius');
     record(node, at, keys);
     for (const key of ['x', 'y', 'width', 'height']) scalar(node[key], `${at}.${key}`, channels, key === 'x' || key === 'y' ? undefined : 0);
@@ -519,6 +630,7 @@ function checkNode(value: unknown, at: string, context: NodeValidation, depth: n
     invalid(`${at}.kind`, 'expected ellipse, roundRect, path, image, mesh, text or group');
   }
   if (node.opacity !== undefined) scalar(node.opacity, `${at}.opacity`, channels, 0, 1);
+  checkBlend(node.blend, `${at}.blend`);
   if (node.feather !== undefined) scalar(node.feather, `${at}.feather`, channels, 0, MAX_FEATHER);
   if (node.kind === 'path' && node.fill === undefined && node.stroke !== undefined) return;
   if (typeof node.fill === 'string') {
@@ -529,14 +641,16 @@ function checkNode(value: unknown, at: string, context: NodeValidation, depth: n
     checkColor(node.fill, `${at}.fill`, context.palette);
     return;
   }
-  const fill = record(node.fill, `${at}.fill`, ['kind', 'x', 'y', 'radius', 'colors']);
-  if (fill.kind !== 'radial') invalid(`${at}.fill.kind`, 'expected radial');
+  if (node.fill && typeof node.fill === 'object' && (node.fill as { kind?: unknown }).kind === 'linear') {
+    checkLinearGradient(node.fill, `${at}.fill`, channels);
+    return;
+  }
+  const fill = record(node.fill, `${at}.fill`, ['kind', 'x', 'y', 'radius', 'colors', 'positions']);
+  if (fill.kind !== 'radial') invalid(`${at}.fill.kind`, 'expected radial or linear');
   scalar(fill.x, `${at}.fill.x`, channels);
   scalar(fill.y, `${at}.fill.y`, channels);
   scalar(fill.radius, `${at}.fill.radius`, channels, 0.001);
-  const colors = list(fill.colors, `${at}.fill.colors`, 2);
-  if (colors.length !== 2) invalid(`${at}.fill.colors`, 'expected two colors');
-  colors.forEach((item, i) => color(item, `${at}.fill.colors[${i}]`));
+  checkGradientStops(fill, `${at}.fill`);
 }
 
 function validateAsset(value: unknown): DrawableMotionAsset {
@@ -594,7 +708,7 @@ function validateAsset(value: unknown): DrawableMotionAsset {
   number(artboard.height, 'artboard.height', 1, 4096);
   const nodes = list(knownNodes(artboard.nodes), 'artboard.nodes', 256);
   if (!nodes.length) invalid('artboard.nodes', 'add at least one shape');
-  const context = { channels, images, imageSlots, fonts, fontSlots, values, palette, points: new Set<string>() };
+  const context = { channels, images, imageSlots, fonts, fontSlots, values, palette, points: new Set<string>(), repeatBudget: MAX_REPEATED_NODES };
   nodes.forEach((node, i) => checkNode(node, `artboard.nodes[${i}]`, context, 0));
   if (data.semantics !== undefined) {
     const names = new Set<string>();

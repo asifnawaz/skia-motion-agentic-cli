@@ -1,3 +1,4 @@
+import { repeatCount, repeatOffset } from './asset-repeat';
 import { MAX_FEATHER, resolveAssetColor, type AssetNode, type AssetStroke, type AssetTextNode, type MotionAsset, type PathCommand } from './asset';
 import { anchorOffset, layoutAsset } from './asset-layout';
 import { meshPinPosition, meshPosition, type MeshVertex, type MeshNode } from './asset-mesh';
@@ -161,6 +162,20 @@ export function assetSVG(
   };
   // The preview has no text measurement: a text's ink is 0.6 of its font size per character, from its start, and its cap band 0.25 to
   // 0.95 of the size below its top. The app and asset check measure both with Skia (asset frame --out=*.png shows the app's).
+  const gradientStops = (colors: readonly string[], positions?: readonly number[]) => colors.map((color, i) => {
+    const alpha = color.length === 9 ? parseInt(color.slice(7), 16) / 255 : 1;
+    return `<stop offset="${positions?.[i] ?? i / (colors.length - 1)}" stop-color="${color.slice(0, 7)}" stop-opacity="${alpha}"/>`;
+  }).join('');
+  const linear = (fill: import('./asset').LinearGradient, dx = 0, dy = 0): string => {
+    const x1 = dx + read(fill.x1);
+    const y1 = dy + read(fill.y1);
+    const x2 = dx + read(fill.x2);
+    const y2 = dy + read(fill.y2);
+    if (x1 === x2 && y1 === y2) return fill.colors[fill.colors.length - 1]!;
+    const id = `light-${defs.length}`;
+    defs.push(`<linearGradient id="${id}" gradientUnits="userSpaceOnUse" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}">${gradientStops(fill.colors, fill.positions)}</linearGradient>`);
+    return `url(#${id})`;
+  };
   const roughInk = (node: AssetTextNode, text: string): TextInk => {
     const width = [...text].length * node.fontSize * 0.6;
     const left = node.align === 'center' ? (node.width - width) / 2 : (node.align === 'end') === (node.direction !== 'rtl') ? node.width - width : 0;
@@ -182,18 +197,26 @@ export function assetSVG(
       const child = node.children[index]!;
       return child.kind === 'image' && !asset.imageSlots?.[child.image] ? asset.imageInk?.[child.image] : undefined;
     }, Boolean(row.plate?.widest));
-    const { moves } = rowLayout(items, row.gap, align, rtl);
+    const { moves } = rowLayout(items, row.gap, align, rtl, row.wrap);
     let plate = '';
     if (row.plate) {
-      const [x0, y0, x1, y1] = plateBox(widest, bands, row.gap, align, rtl, row.plate.padding);
+      const [x0, y0, x1, y1] = plateBox(widest, bands, row.gap, align, rtl, row.plate.padding, row.wrap);
       const radius = Math.min(row.plate.radius ?? Infinity, (x1 - x0) / 2, (y1 - y0) / 2);
       const stroke = row.plate.stroke ? ` stroke="${resolveAssetColor(row.plate.stroke.color, asset.palette ?? {})}" stroke-width="${row.plate.stroke.width}"` : '';
       plate = `<rect x="${x0}" y="${y0}" width="${x1 - x0}" height="${y1 - y0}" rx="${radius}" fill="${resolveAssetColor(row.plate.fill, asset.palette ?? {})}"${stroke}/>`;
     }
     return plate + node.children.map((child, index) => `<g transform="translate(${moves[index]![0]} ${moves[index]![1]})">${draw(child)}</g>`).join('');
   };
-  const draw = (node: AssetNode, paddingX = 0, paddingY = 0): string => {
+  const draw = (node: AssetNode, paddingX = 0, paddingY = 0, composited = false): string => {
+    if (!composited && 'blend' in node && node.blend) {
+      const mode = node.blend === 'plus' ? 'plus-lighter' : node.blend;
+      return `<g style="mix-blend-mode:${mode}">${draw(node, paddingX, paddingY, true)}</g>`;
+    }
     if (node.kind === 'group') {
+      const alpha = opacity(read(node.opacity, 1));
+      const groupOpacity = alpha === 1 ? '' : ` opacity="${alpha}"`;
+      const sigma = Math.min(MAX_FEATHER, Math.max(0, read(node.blur)));
+      const groupBlur = sigma > 0 ? ` style="filter:blur(${sigma}px)"` : '';
       let clip = '';
       if (node.clip) {
         const id = `clip-${defs.length}`;
@@ -203,10 +226,26 @@ export function assetSVG(
       }
       const offset = anchorOffset(node.anchor, paddingX, paddingY);
       const transform = `translate(${read(node.x) + offset.x} ${read(node.y) + offset.y}) rotate(${read(node.rotation)}) scale(${read(node.scaleX, 1)} ${read(node.scaleY, 1)})`;
-      if (node.row) return `<g transform="${transform}"${clip}>${svgRow(node)}</g>`;
-      return `<g transform="${transform}"${clip}>${node.children.map((child) => draw(child)).join('')}</g>`;
+      if (node.row) return `<g transform="${transform}"${clip}${groupOpacity}${groupBlur}>${svgRow(node)}</g>`;
+      if (node.repeat) {
+        const repeat = node.repeat;
+        const name = repeat.count.value;
+        const count = repeatCount(repeat, values[name] ?? asset.machine.values?.[name]?.default);
+        const child = count ? draw(node.children[0]!) : '';
+        const dx = read(repeat.drift?.x);
+        const dy = read(repeat.drift?.y);
+        let instances = '';
+        for (let i = 0; i < count; i++) {
+          const [x, y] = repeatOffset(repeat, i, dx, dy);
+          instances += `<g transform="translate(${x} ${y})">${child}</g>`;
+        }
+        return `<g transform="${transform}"${clip}${groupOpacity}${groupBlur}>${instances}</g>`;
+      }
+      return `<g transform="${transform}"${clip}${groupOpacity}${groupBlur}>${node.children.map((child) => draw(child)).join('')}</g>`;
     }
     if (node.kind === 'text') {
+      const alpha = opacity(read(node.opacity, 1));
+      const textOpacity = alpha === 1 ? '' : ` opacity="${alpha}"`;
       hasText = true;
       const bound = (name: string) => {
         const found = values[name] ?? asset.machine.values?.[name]?.default;
@@ -255,7 +294,8 @@ export function assetSVG(
             }
             return `<g clip-path="url(#${id})"><g${blur}>${glyph(digitText(current, frame.zero), column, y0 - turn * line)}${turn > 0 ? glyph(digitText(next, frame.zero), column, y0 + (1 - turn) * line) : ''}</g></g>`;
           }).join('');
-          return `${glyph(left, x0, y0)}${columns}${glyph(right, digits + digitsWidth, y0)}`;
+          const run = `${glyph(left, x0, y0)}${columns}${glyph(right, digits + digitsWidth, y0)}`;
+          return textOpacity ? `<g${textOpacity}>${run}</g>` : run;
         } else value = progress < 0.5 ? from : value;
       }
       if (!value) return '';
@@ -270,7 +310,13 @@ export function assetSVG(
       const y = read(node.y);
       const clip = `text-width-${defs.length}`;
       defs.push(`<clipPath id="${clip}"><rect x="${x}" y="${y - node.fontSize}" width="${node.width}" height="${3 * node.fontSize}"/></clipPath>`);
-      return `<text x="${x + node.width * shift}" y="${y}" dominant-baseline="hanging" text-anchor="${anchor}" direction="${direction}" font-family="${family}" font-size="${node.fontSize}" fill="${node.fill}" clip-path="url(#${clip})"${featureStyle}>${content}</text>`;
+      const label = (fill: string, attributes = '') => `<text x="${x + node.width * shift}" y="${y}" dominant-baseline="hanging" text-anchor="${anchor}" direction="${direction}" font-family="${family}" font-size="${node.fontSize}" fill="${fill}" clip-path="url(#${clip})"${featureStyle}${attributes}>${content}</text>`;
+      const textFill = node.gradient ? linear(node.gradient, x, y) : node.fill;
+      const glowAlpha = node.glow && opacity(read(node.glow.opacity, 1));
+      if (!node.glow || !glowAlpha) return label(textFill, textOpacity);
+      const sigma = Math.min(MAX_FEATHER, Math.max(0, read(node.glow.sigma)));
+      const filter = sigma ? ` style="filter:blur(${sigma}px)"` : '';
+      return `<g${textOpacity}><g transform="translate(${read(node.glow.x)} ${read(node.glow.y)})" opacity="${glowAlpha}"${filter}>${label(node.glow.color)}</g>${label(textFill)}</g>`;
     }
     const alpha = opacity(read(node.opacity, 1));
     if (node.kind === 'mesh') {
@@ -297,13 +343,11 @@ export function assetSVG(
     }
     let fill = node.fill ?? 'none';
     if (typeof fill !== 'string' && 'palette' in fill) fill = resolveAssetColor(fill, asset.palette ?? {});
+    if (typeof fill !== 'string' && fill.kind === 'linear') fill = linear(fill);
     if (typeof fill !== 'string') {
       const id = `light-${defs.length}`;
       const center = `cx="${read(fill.x)}" cy="${read(fill.y)}" r="${Math.max(0.001, read(fill.radius))}"`;
-      const stops = fill.colors.map((color, i) => {
-        const alpha = color.length === 9 ? parseInt(color.slice(7), 16) / 255 : 1;
-        return `<stop offset="${i}" stop-color="${color.slice(0, 7)}" stop-opacity="${alpha}"/>`;
-      }).join('');
+      const stops = gradientStops(fill.colors, fill.positions);
       defs.push(`<radialGradient id="${id}" gradientUnits="userSpaceOnUse" ${center}>${stops}</radialGradient>`);
       fill = `url(#${id})`;
     }

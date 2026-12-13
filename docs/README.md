@@ -11,8 +11,9 @@ Read any topic below with `skac docs <topic>`. The topic is the file name withou
 [workflow.md](workflow.md) is `docs workflow`. `docs` on its own returns this index, and
 `docs --search <text>` lists each line, in every topic, that mentions the text.
 Topics a project adds through the `docs` list in `skia-motion.json` appear too.
+For Canvas ports, see [Canvas to Skac](motion/canvas-to-skac.md). For reusable 2D effects, see the [shared authoring kit](motion/shared-kit.md). For narrated lessons and captioned videos, see [explainer verification](motion/explainer-verification.md) or run `skac asset guide explainer`.
 
-For runtime changes and agent setup, see [upgrade.md](upgrade.md) or run `skac docs upgrade`.
+For the [4.0.0 compatibility matrix, rollout and rollback](upgrade.md), run `skac docs upgrade`.
 
 ## Pack an interactive asset
 
@@ -23,12 +24,9 @@ skac asset check game-hud.motion.json
 skac asset pack game-hud.motion.json
 ```
 
-In a React Native or Expo app, install the standalone player and pass the packed file's UTF-8
-text to `MotionPlayer` from `skia-motion-runtime`.
-
-```sh
-npm install --save-exact skia-motion-runtime@3.0.0
-```
+In React Native or Expo, [check the installed player](upgrade.md#check-the-installed-pair)
+before using a newly packed file. Pass JSON as UTF-8 text or binary as a
+`Uint8Array` to `MotionPlayer` from `skia-motion-runtime`. See [native setup](app.md).
 
 [Runtime on npm](https://www.npmjs.com/package/skia-motion-runtime) · [App playback example](https://github.com/asifnawaz/skia-motion-agentic-cli#play-an-asset-in-react-native-or-expo)
 

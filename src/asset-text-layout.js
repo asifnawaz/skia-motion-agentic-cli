@@ -41,10 +41,18 @@ export async function loadCanvasKit() {
   }
 }
 
+function fittedText(kit, provider, node, text) {
+  if (node.minFontSize === undefined) return node;
+  const fontSize = assetRuntime().fitFontSize(node.fontSize, node.minFontSize, (size) =>
+    paragraphMetrics(kit, provider, { ...node, fontSize: size }, text, false).lines.length <= (node.maxLines ?? 1));
+  return { ...node, fontSize };
+}
+
 function trackTextLayout(kit, provider, node, text) {
   if (!node.fonts?.length) return { reason: 'system-font' };
   // CanvasKit can report the CRLF pair as missing glyphs. Shape it as one hard break.
   const normalized = text.replaceAll('\r\n', '\n');
+  node = fittedText(kit, provider, node, normalized);
   const { lines, missing } = paragraphMetrics(kit, provider, node, normalized, false);
   if (missing.length) {
     const codepoints = [...new Set(missing)].sort((a, b) => a - b)
@@ -54,6 +62,7 @@ function trackTextLayout(kit, provider, node, text) {
   return {
     ...paragraphMetrics(kit, provider, node, normalized, true),
     requiredLines: lines.length,
+    fontSize: node.fontSize,
     wrapped: lines.some((line, index) => index < lines.length - 1 && !line.isHardBreak),
     explicitBreaks: text.match(/\r\n|[\n\r\u0085\u2028\u2029]/gu)?.length ?? 0,
   };
@@ -116,6 +125,7 @@ export async function measureTextExtents({ fonts, missing }, cases) {
 
 /** One text's ink box and optical band, in the node's own units, or undefined when a glyph is missing. */
 function inkOf(kit, provider, heights, node, text) {
+  node = fittedText(kit, provider, node, text);
   const style = new kit.ParagraphStyle({
     textStyle: new kit.TextStyle({ fontSize: node.fontSize, fontFamilies: node.fonts, fontFeatures: node.fontFeatures }),
     textDirection: node.direction === 'rtl' ? kit.TextDirection.RTL : kit.TextDirection.LTR,
@@ -158,7 +168,9 @@ function inkOf(kit, provider, heights, node, text) {
     const measured = assetRuntime().textInk(glyphs, first, last, text, face ?? { cap: 0, x: 0 });
     if (!measured) return undefined;
     const { box: ink, band } = measured;
-    return { left: ink[0], top: ink[1], width: ink[2] - ink[0], height: ink[3] - ink[1], band, source: 'layout' };
+    const words = node.wordAnchors ? assetRuntime().wordRanges(text).map(([start, end]) => paragraph
+      .getRectsForRange(start, end, kit.RectHeightStyle.Tight, kit.RectWidthStyle.Tight).map(({ rect }) => Array.from(rect))) : undefined;
+    return { left: ink[0], top: ink[1], width: ink[2] - ink[0], height: ink[3] - ink[1], band, source: 'layout', ...(words && { words }) };
   } finally {
     paragraph?.delete();
     builder.delete();
@@ -166,7 +178,7 @@ function inkOf(kit, provider, heights, node, text) {
 }
 
 export const extentKey = (node, text) =>
-  JSON.stringify([text, node.fonts, node.width, node.fontSize, node.maxLines, node.direction, node.align, node.fontFeatures]);
+  JSON.stringify([text, node.fonts, node.width, node.fontSize, node.maxLines, node.direction, node.align, node.fontFeatures, node.wordAnchors, node.minFontSize]);
 
 export async function measureTextLayout({ fonts, missing }, cases, viewport, samples) {
   const stats = { engine: 'skia-paragraph', viewport, samples, measured: 0, unmeasured: 0, overflow: 0 };
@@ -179,7 +191,7 @@ export async function measureTextLayout({ fonts, missing }, cases, viewport, sam
       if (stats.measured + stats.unmeasured >= MAX_CASES) {
         fail('text layout check exceeds 4,096 distinct node and text pairs', 'check fewer trace times or choose one artboard');
       }
-      const key = JSON.stringify([text, node.fonts, node.width, node.fontSize, node.maxLines, node.direction, node.align, node.fontFeatures]);
+      const key = JSON.stringify([text, node.fonts, node.width, node.fontSize, node.maxLines, node.direction, node.align, node.fontFeatures, node.minFontSize]);
       let layout = cache.get(key);
       if (!layout) {
         const missingSlots = node.fonts?.filter((name) => missing.includes(name));
@@ -211,13 +223,18 @@ export async function measureTextLayout({ fonts, missing }, cases, viewport, sam
         });
       } else {
         stats.measured++;
+        if (node.minFontSize !== undefined) (stats.fit ??= []).push({
+          where, t_ms, fromFontSize: node.fontSize, fontSize: layout.fontSize, minFontSize: node.minFontSize,
+          requiredLines: layout.requiredLines, maxLines, fits: !layout.overflow,
+        });
         if (!layout.overflow) continue;
         stats.overflow++;
         warnings.push({
           code: 'text-overflow', ...sample,
           requiredLines: layout.requiredLines, explicitBreaks: layout.explicitBreaks, wrapped: layout.wrapped,
           error: `The text needs ${layout.requiredLines} lines and exceeds the ${maxLines}-line budget.`,
-          hint: 'Widen the text node, increase maxLines, or shorten the sampled label.',
+          hint: node.minFontSize === undefined ? 'Widen the text node, increase maxLines, or shorten the sampled label.'
+            : 'It still overflows at the readable minimum. Widen the node or page the text at meaningful breaks.',
         });
       }
     }

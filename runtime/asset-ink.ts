@@ -11,6 +11,8 @@ export type TextInk = { box: Box; band: readonly [number, number] };
 /** One laid-out child of a row: its ink box in the row's units before it is moved, and the height its centre sits at. */
 export type RowItem = { box: Box; centre: number };
 export type RowAlign = 'start' | 'center' | 'end';
+export type RowWrap = { width: number; lineGap: number; maxLines?: number };
+type RowLayout = { moves: [number, number][]; box: Box; lineCount: number };
 
 /** Whether a code point is in a flat, ascending [first, last, ...] range table. */
 function inRanges(code: number, ranges: readonly number[]): boolean {
@@ -113,7 +115,7 @@ export function blendInk(from: TextInk | undefined, to: TextInk | undefined, pro
  * and down so its optical centre is at 0. `align` puts the row's ink start, centre or end at 0. Returns each item's move and the
  * row's ink box after the moves.
  */
-export function rowLayout(items: readonly RowItem[], gap: number, align: RowAlign = 'start', rtl = false): { moves: [number, number][]; box: Box } {
+function flatRowLayout(items: readonly RowItem[], gap: number, align: RowAlign, rtl: boolean): RowLayout {
   'worklet';
   const order = items.map((_, i) => i);
   if (rtl) order.reverse();
@@ -131,19 +133,60 @@ export function rowLayout(items: readonly RowItem[], gap: number, align: RowAlig
   const width = items.length ? cursor - gap : 0;
   const shift = align === 'center' ? -width / 2 : align === 'end' ? -width : 0;
   for (const move of moves) move[0] += shift;
-  return { moves, box: items.length ? [shift, top, shift + width, bottom] : [0, 0, 0, 0] };
+  return { moves, box: items.length ? [shift, top, shift + width, bottom] : [0, 0, 0, 0], lineCount: items.length ? 1 : 0 };
+}
+
+/**
+ * Wrap in logical child order, then use the ordinary ink layout for each line. RTL lines start at
+ * the right edge, not with a reversed paragraph. A child is never split; an oversized child occupies one line.
+ */
+function wrappedRowLayout(items: readonly RowItem[], gap: number, align: RowAlign, rtl: boolean, wrap: RowWrap) {
+  'worklet';
+  const moves: [number, number][] = items.map(() => [0, 0]);
+  const lineAlign = rtl ? align === 'start' ? 'end' : align === 'end' ? 'start' : 'center' : align;
+  let start = 0;
+  let width = 0;
+  let right = -Infinity;
+  let left = Infinity;
+  let top = 0;
+  let bottom = 0;
+  let lineCount = 0;
+  // Mutually recursive worklet helpers cannot capture each other; line placement therefore uses the flat helper.
+  for (let i = 0; i <= items.length; i++) {
+    const item = items[i];
+    const itemWidth = item ? item.box[2] - item.box[0] : 0;
+    if (i > start && (!item || width + gap + itemWidth > wrap.width + 1e-8)) {
+      const { moves: offsets, box } = flatRowLayout(items.slice(start, i), gap, lineAlign, rtl);
+      lineCount++;
+      const dy = start === 0 ? 0 : bottom + wrap.lineGap - box[1];
+      if (start === 0) top = box[1];
+      offsets.forEach(([x, y], j) => { moves[start + j] = [x, y + dy]; });
+      left = Math.min(left, box[0]);
+      right = Math.max(right, box[2]);
+      bottom = box[3] + dy;
+      start = i;
+      width = 0;
+    }
+    if (item) width += (i > start ? gap : 0) + itemWidth;
+  }
+  return { moves, box: [left, top, right, bottom] as Box, lineCount };
+}
+
+export function rowLayout(items: readonly RowItem[], gap: number, align: RowAlign = 'start', rtl = false, wrap?: RowWrap): RowLayout {
+  'worklet';
+  return wrap && items.length ? wrappedRowLayout(items, gap, align, rtl, wrap) : flatRowLayout(items, gap, align, rtl);
 }
 
 /**
  * A row's plate: around the row laid out with `widest` items (the bound texts showing their widest sample), so its width never changes
  * with the value, and as tall as the tallest band or box above and below 0 plus the padding, so it never changes with descenders either.
  */
-export function plateBox(widest: readonly RowItem[], bands: readonly [number, number][], gap: number, align: RowAlign, rtl: boolean, padding: readonly [number, number]): Box {
+export function plateBox(widest: readonly RowItem[], bands: readonly [number, number][], gap: number, align: RowAlign, rtl: boolean, padding: readonly [number, number], wrap?: RowWrap): Box {
   'worklet';
-  const { box } = rowLayout(widest, gap, align, rtl);
+  const { box } = rowLayout(widest, gap, align, rtl, wrap);
   let half = 0;
   for (const [top, bottom] of bands) half = Math.max(half, -top, bottom);
-  return [box[0] - padding[0], -half - padding[1], box[2] + padding[0], half + padding[1]];
+  return [box[0] - padding[0], Math.min(-half, wrap ? box[1] : 0) - padding[1], box[2] + padding[0], Math.max(half, wrap ? box[3] : 0) + padding[1]];
 }
 
 type Scalar = number | string;

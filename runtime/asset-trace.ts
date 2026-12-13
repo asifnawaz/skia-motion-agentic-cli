@@ -16,6 +16,7 @@ export { imageFileSize } from './asset-image';
 export { assetSVG } from './asset-svg';
 export { rollFrame, rollTextStyle } from './asset-roll';
 export { capShare, plateBox, rowLayout, textCase, textInk } from './asset-ink';
+export { fitFontSize, wordRanges } from './asset-words';
 import { rollTextStyle } from './asset-roll';
 export { validateMachine } from './machine-schema.js';
 

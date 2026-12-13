@@ -10,6 +10,7 @@ import { loadMotionAsset, type LoadedMotionAsset } from './asset-load';
 import { fitAsset, type AssetLayoutOptions } from './asset-layout';
 import { useMachine, type MachineHandle, type MachineInputs, type MachineValues } from './useMachine';
 import type { Machine, Pose, StateEntry } from '../templates/motion/machine';
+import { prepareAudioMotionTimeline, sampleAudioMotionTimeline, type AudioMotionTimelineState, type MotionAudioSyncCue } from './audio-timeline';
 
 export { parseAsset, parseAssetFile, selectArtboard, type MotionAsset, type MotionAssetFile, type AssetMarkerEvent } from './asset';
 export type { MotionAssetData } from './asset-binary';
@@ -92,7 +93,7 @@ function AssetPicture({ drawing, images, pose, snapshot, readOnUI, width, height
   // The machine writes a new snapshot every frame it runs, even when nothing drawn moves (a hold, a timer, a state that waits).
   // Bound text is read from it here and published only when a string changes, so the picture below is recorded again only when
   // the pose, a host channel or a bound string changes, not on every machine frame.
-  const texts = useSharedValue<Record<string, string>>({});
+  const texts = useSharedValue<Record<string, string | number>>({});
   useAnimatedReaction(
     () => {
       // The reaction subscribes to captured shared values, and readOnUI hides its snapshot.
@@ -100,16 +101,16 @@ function AssetPicture({ drawing, images, pose, snapshot, readOnUI, width, height
       let key = '';
       for (const name of drawing.textBindings ?? []) {
         const value = readOnUI(name);
-        if (typeof value === 'string') key += name + '\x01' + value + '\x02';
+        if (typeof value === 'string' || typeof value === 'number') key += name + '\x01' + value + '\x02';
       }
       return key;
     },
     (key, previous) => {
       if (key === previous) return;
-      const values: Record<string, string> = {};
+      const values: Record<string, string | number> = {};
       for (const name of drawing.textBindings ?? []) {
         const value = readOnUI(name);
-        if (typeof value === 'string') values[name] = value;
+        if (typeof value === 'string' || typeof value === 'number') values[name] = value;
       }
       texts.value = values;
     },
@@ -267,6 +268,8 @@ export type MotionClipOptions = AssetLayoutOptions & {
   reduced?: boolean;
   channels?: MotionSharedNumbers;
   text?: Readonly<Record<string, string>>;
+  /** Explicit numeric machine values for stateless drawing (for example, repeat counts). */
+  numbers?: Readonly<Record<string, number>>;
 };
 
 /**
@@ -289,10 +292,10 @@ export function drawMotionPose(
   canvas: SkCanvas, asset: LoadedMotionAsset, channels: Pose['channels'], options: MotionClipOptions,
 ): void {
   'worklet';
-  const text: Record<string, string> = {};
+  const text: Record<string, string | number> = {};
   for (const key of asset.drawing.textBindings ?? []) {
-    const value = options.text?.[key] ?? asset.machine.values?.[key]?.default;
-    if (typeof value === 'string') text[key] = value;
+    const value = options.text?.[key] ?? options.numbers?.[key] ?? asset.machine.values?.[key]?.default;
+    if (typeof value === 'string' || typeof value === 'number') text[key] = value;
   }
   drawAsset(canvas, asset.drawing, channels, options.width, options.height, asset.images, text, options);
 }
@@ -307,7 +310,7 @@ export function drawMotionClip(
 
 let nextPictureId = 0;
 const PICTURE_MEMO_LIMIT = 64;
-type PictureMemo = { inputs?: string; channels?: Pose['channels']; picture?: ReturnType<typeof createPicture> };
+type PictureMemo = { inputs?: string; channels?: Pose['channels']; values?: Record<string, number | string>; picture?: ReturnType<typeof createPicture>; timelineState?: AudioMotionTimelineState; timelineTarget?: number; overrides?: Pose['channels'] };
 
 /**
  * One MotionPicture's last pose and picture, on the thread that draws it. It lives on the thread's global object, not in a shared value:
@@ -326,7 +329,7 @@ function pictureMemo(id: string): PictureMemo {
   return memo;
 }
 
-function sameChannels(left: Pose['channels'] | undefined, right: Pose['channels']): boolean {
+function sameRecord<T extends number | string>(left: Record<string, T> | undefined, right: Record<string, T>): boolean {
   'worklet';
   if (!left) return false;
   let count = 0;
@@ -358,7 +361,7 @@ export function MotionPicture({ asset, clip, timeMs, ...options }: MotionClipOpt
     const memo = pictureMemo(id);
     // Reanimated runs no mapper when a shared value is set to the object it already holds: returning the last picture leaves the
     // canvas as it is.
-    if (memo.picture && memo.inputs === inputs && sameChannels(memo.channels, channels)) return memo.picture;
+    if (memo.picture && memo.inputs === inputs && sameRecord(memo.channels, channels)) return memo.picture;
     const recorded = createPicture(
       (canvas) => drawMotionPose(canvas, asset, channels, options),
       Skia.XYWHRect(0, 0, options.width, options.height),
@@ -367,6 +370,60 @@ export function MotionPicture({ asset, clip, timeMs, ...options }: MotionClipOpt
     memo.channels = channels;
     memo.picture = recorded;
     return recorded;
+  });
+  return <Picture picture={picture} />;
+}
+
+
+/** Draw a multi-layer packed scene at the host audio clock. This does not play audio or intercept presses.
+ * Use MotionPlayer instead when app-owned interactions control its state machine. */
+export function MotionTimelinePicture({ asset, timeMs, durationMs, cues, frameRate, active = true, ...options }: MotionClipOptions & {
+  asset: LoadedMotionAsset;
+  timeMs: SharedValue<number>;
+  durationMs: number;
+  cues?: readonly MotionAudioSyncCue[];
+  /** Optional media-time redraw buckets (1–60 fps). Omitting this preserves exact seeks. */
+  frameRate?: number;
+  /** Freeze painting while an offscreen scene remains mounted. */
+  active?: boolean;
+}) {
+  if (frameRate !== undefined && (!Number.isInteger(frameRate) || frameRate < 1 || frameRate > 60)) {
+    throw new RangeError('motion timeline frameRate must be 1 to 60');
+  }
+  const timeline = useMemo(() => prepareAudioMotionTimeline(asset.machine, asset.clips, durationMs, cues), [asset, durationMs, cues]);
+  const id = useMemo(() => `timeline${nextPictureId++}`, [timeline]);
+  const { channels: _shared, ...plain } = options;
+  const inputs = JSON.stringify(plain);
+  const picture = useDerivedValue(() => {
+    const memo = pictureMemo(id);
+    if (!active && memo.picture) return memo.picture;
+    const raw = timeMs.value;
+    const position = Math.max(0, Math.min(durationMs, Number.isFinite(raw) ? raw : 0));
+    const target = frameRate && position > 0 && position < durationMs
+      ? Math.floor(position * frameRate / 1000 + 1e-9) * 1000 / frameRate : position;
+    const overrides = readChannels({}, options.channels);
+    if (memo.picture && memo.inputs === inputs && memo.timelineTarget === target && sameRecord(memo.overrides, overrides)) return memo.picture;
+    const sampled = sampleAudioMotionTimeline(timeline, asset.clips, target, memo.timelineState, options.reduced, asset.drawing.channels);
+    memo.timelineState = sampled.state;
+    memo.timelineTarget = target;
+    memo.overrides = overrides;
+    const channels = { ...sampled.channels, ...overrides };
+    const values: Record<string, string | number> = {};
+    for (const name of asset.drawing.textBindings ?? []) {
+      const index = Object.hasOwn(timeline.compiled.index, name) ? timeline.compiled.index[name] : undefined;
+      const value = options.text?.[name] ?? options.numbers?.[name]
+        ?? (index === undefined ? undefined : sampled.state.snapshot.vals[index]);
+      if (typeof value === 'string' || typeof value === 'number') values[name] = value;
+    }
+    if (memo.picture && memo.inputs === inputs && sameRecord(memo.channels, channels) && sameRecord(memo.values, values)) return memo.picture;
+    memo.picture = createPicture(
+      (canvas) => drawAsset(canvas, asset.drawing, channels, options.width, options.height, asset.images, values, options),
+      Skia.XYWHRect(0, 0, options.width, options.height),
+    );
+    memo.inputs = inputs;
+    memo.channels = channels;
+    memo.values = values;
+    return memo.picture;
   });
   return <Picture picture={picture} />;
 }
