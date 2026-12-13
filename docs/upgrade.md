@@ -1,16 +1,34 @@
 # Upgrade Skia Motion without guessing
 
-## Unreleased: automatic compact packing
+## Breaking change: new packs for old apps
 
-Upgrade the CLI and app runtime together before shipping new default packs. When
-tracks save at least 256 bytes, or ordinary binary would exceed the pack limit,
-the CLI's default uses the compact container. Content is unchanged, but the
-published 4.0.0 runtime cannot decode this container. Existing packs remain
-readable. Look for `skmo-v1-compact-tracks` in the runtime's published
-`skacRuntime.assetContainers` before shipping compact packs. To ship to existing consumers, choose `--format=binary` or
-`--format=json` explicitly until the new reader is installed.
+**4.0.0 → unreleased candidate (expected major release).** The breaking
+change is what a new CLI can **write by default**, not what the new runtime
+can read. Keep existing 4.0.0 JSON and binary packs. No migration or repack
+is required. A release note saying `Files: no change` refers to those
+existing files, not new exports.
 
+| Check | Published 4.0.0 | Candidate |
+| --- | --- | --- |
+| `skac asset pack` / `asset build` defaults | JSON / ordinary binary | Both can select compact automatically |
+| Reader | JSON and ordinary SKMO v1 | Both old formats plus `skmo-v1-compact-tracks` |
+| New scene features, e.g. text `glow` | Rejected even in JSON or ordinary binary | Supported |
+| Offline export | Existing TypeScript/Remotion workflow | Also [packed-scene MP4](motion/asset-video.md) via `skac asset video` |
+| App playback | `MotionPlayer` and `MotionPicture` | Also `MotionTimelinePicture` and `skia-motion-runtime/audio-timeline` for a [host media clock](motion/audio-timeline.md) |
 
+The new CLI selects compact when lossless track encoding saves at least
+256 bytes or ordinary binary would exceed 1 MiB. Otherwise `pack` prefers
+JSON when it fits and `build` uses ordinary binary. Read the actual
+`pack` result (`format`, `requiresCompactReader: true` for compact) or
+`artifacts.pack` in the build's `receipt.json`. Even `--format=compact`
+can produce ordinary binary if no tracks benefit.
+
+Both binary variants start with `SKMO`, version 1. At byte offset 5 the
+flags are `0x00` for ordinary binary or `0x01` for compact tracks. The
+4.0.0 reader reports `invalid SKMO asset: unsupported header flags` for
+compact. Do not clear the flag: the track data is encoded differently.
+
+## Check the installed pair
 
 The CLI, installed app runtime, compiled native app, and asset format are
 different version surfaces. Inspect the actual installation before choosing a
@@ -30,6 +48,72 @@ node -e "const p=JSON.parse(require('node:fs').readFileSync('node_modules/skia-m
 | Installed manifest has no `skacRuntime` marker | Read the installed package README and lockfile. Do not add, require, or claim C++ based on an example from a newer checkout. |
 | Manifest advertises `trackSampler: "cpp-indexed"`, `nativeBinding: "manual-jsi"`, `typescriptSamplerFallback: false` | This app runtime requires the indexed C++ sampler. Pin the exact archive or resolved dependency and pair it with a new native build. The package ships source, not an auto-linked module. |
 | Only the CLI changed | Keep the app dependency and native build unchanged unless the asset uses a format or feature the installed runtime cannot read. |
+
+Check the CLI's command list for `--format=auto|json|binary|compact` and
+the installed runtime's `skacRuntime.assetContainers` for
+`skmo-v1-compact-tracks`. If the marker is missing, do not send compact.
+Check the installed exports before importing the new media-clock APIs.
+A successful offline MP4 export neither upgrades the app nor proves smooth
+playback on a phone.
+
+## Keep a 4.0.0 audience working
+
+Pin the known-good CLI and runtime in the build and app lockfiles. If using
+the candidate CLI, choose a legacy container **and** stick to features the
+old reader understands. In an empty directory, try this with the candidate:
+
+```sh
+skac asset sample game-hud
+skac asset pack game-hud.motion.json --format=binary --out=game-hud-binary.skmotion
+skac asset pack game-hud.motion.json --format=json --out=game-hud-json.skmotion
+skac asset pack game-hud.motion.json --format=compact --out=game-hud-compact.skmotion
+skac asset check game-hud-compact.skmotion
+```
+
+Repeat `skac asset check` on **each output** with a separate pinned 4.0.0
+CLI. For this sample, binary and JSON pass; compact fails with the header
+error above. By contrast, a text node with `"glow":{"color":"#FF0000","sigma":2}`
+fails on 4.0.0 with `glow: unknown field` even in the first two containers.
+Use the last compatible artwork or a separately authored fallback, not a
+renamed file. A check with the newer CLI alone misses both failures.
+
+For a mixed fleet, serve the compatible file to everyone or route separate,
+versioned assets by **installed reader**. Never replace a legacy URL in
+place. Check the file that actually ships: the automatic `asset build`
+output can differ from an explicit `asset pack`. Use UTF-8 text for JSON and
+`Uint8Array` for binary, including compact.
+
+## Stage and roll back
+
+1. Keep a known-good CLI pin, runtime pin, native build and asset manifest
+   with the original bytes. In a sandbox app, test the candidate runtime on
+   **unchanged** files first. The 4.0.0 indexed C++ binding is not new here.
+   If adding or changing that binding, follow the native steps below.
+2. Try a compact file and any new drawing fields separately. Compare frames,
+   interactions, seeking and replay on the target build. Measure presented
+   frame intervals and memory on device before claiming a hitch fix.
+3. Enable new assets only for verified apps. If a check fails, revert the
+   asset manifest first, including cached/offline variants. Restore the
+   app's matching runtime and native build together and pin the previous CLI
+   for subsequent builds. Do not downgrade the reader under compact files.
+
+### Maintainers: publishing is separate from rollout
+
+Inspect both packages locally with `npm pack --dry-run` and
+`npm run pack:runtime` in a clean checkout. The CLI includes this guide
+and skill; the standalone player has its own README, exports and native
+sources. Check the PR's Files footer, unit, sampler and app type checks,
+plus rendering tests when selected. The latest **push** CI run for the
+exact current `main` SHA must pass; PR results alone do not unlock release.
+
+Merging does not publish. Preview the manual `release.yml` workflow on
+`main` with `dry_run=true` (default). An approved real release publishes
+the CLI and GitHub release, then dispatches **another** workflow,
+`publish-runtime.yml`, to verify the release archive and publish the
+runtime to npm. That second workflow defaults to **publishing**, not
+preview. Verify both exact npm versions, the installed capability marker
+and a sandbox cold start before switching the asset pipeline. If only
+the CLI is live, keep the old pins and packs.
 
 ## Move a native app to C++ playback
 
@@ -56,11 +140,9 @@ node -e "const p=JSON.parse(require('node:fs').readFileSync('node_modules/skia-m
    inputs, markers/audio, and draw output. Record Android evidence separately
    from iOS. If making a jank claim, compare actually presented frames on the
    same device in equivalent builds; host timing and browser playback do not
-   count as that evidence. Android device playback has been verified; iOS device
-   playback has not. Expo Go cannot install this native binding.
-6. On a failure roll back the app dependency and corresponding native build
-   together. Do not roll back or rewrite the art unless it independently fails
-   asset compatibility.
+   count as that evidence. Previous Android tests do not verify this candidate.
+   Expo Go cannot install this native binding.
+6. If installation fails, follow [Stage and roll back](#stage-and-roll-back).
 
 | Symptom | Check |
 | --- | --- |
@@ -111,7 +193,9 @@ check every artboard, and compare renders and real playback before replacing the
 original. `skac asset preview` uses an independent browser reference sampler;
 it is not a web build of the C++ app runtime.
 
-For the agent skill, prefer the copy shipped with the exact installed CLI.
+## Match the agent skill
+
+Prefer the copy shipped with the exact installed CLI.
 With a pinned version of the `skills` CLI that supports local sync, use
 `skills sync --include skia-motion-agentic-cli --no-remote --no-frozen-lockfile -y`
 for the initial lock, then use `--frozen-lockfile` on repeat installs. Verify

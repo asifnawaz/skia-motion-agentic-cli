@@ -4,8 +4,14 @@ Play interactive `.skmotion` assets in React Native and Expo. A file can contain
 
 ## Install
 
+Upgrading from 4.0.0? Keep your existing files. New compact packs need
+`skmo-v1-compact-tracks` in the installed `skacRuntime.assetContainers`.
+A legacy container does not make new drawing fields readable by 4.0.0.
+See `skac docs upgrade` in the matching CLI for rollout and rollback.
+Check [native setup](#upgrade-to-c-playback) before loading assets.
+
 ```sh
-npm install skia-motion-runtime
+npm install --save-exact skia-motion-runtime
 ```
 
 The app supplies React 19+, React Native 0.79+, `react-native-skia` 3+, Reanimated 4+, and `react-native-worklets` 0.7+. In Expo, use a development build that includes Skia v3.

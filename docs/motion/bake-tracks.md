@@ -77,7 +77,6 @@ cmp before.motion.json compact.motion.json
 Compact packing losslessly stores dense tracks as time and value deltas only
 when their original numbers round-trip exactly. It leaves unsupported or
 inefficient tracks unchanged. It does not remove keys, alter easing, resample
-audio, or change the scene's runtime cost. The receipt's file and scene byte
+audio, or guarantee faster playback. The receipt's file and scene byte
 counts show the actual saving. It can be used independently of authoring-time
-curve simplification. Older runtimes reject the compact container clearly;
-use ordinary binary packing if consumers haven't upgraded.
+curve simplification. For older consumers, check [both container and drawing support](../upgrade.md).
