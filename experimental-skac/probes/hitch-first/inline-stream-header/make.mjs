@@ -1,0 +1,10 @@
+import fs from 'node:fs';
+import {join} from 'node:path';
+import {parseHeader,wrap,verifyPacket} from './container.mjs';
+const [source,out]=process.argv.slice(2);
+const idx=fs.readFileSync(join(source,'index.json.gz'));
+const original=Array.from({length:10},(_,i)=>fs.readFileSync(join(source,'chunk-'+i+'.json.gz')));
+const pack=wrap(idx,original);
+const header=parseHeader(pack.subarray(0,16+idx.length));
+fs.writeFileSync(out,pack);
+console.log(JSON.stringify({header:header.headerBytes,requiredToStart:header.startupBytes,total:pack.length,verifiedPackets:header.windows.map(w=>verifyPacket(w,pack.subarray(w.offset,w.last+1)).length).length},null,2));

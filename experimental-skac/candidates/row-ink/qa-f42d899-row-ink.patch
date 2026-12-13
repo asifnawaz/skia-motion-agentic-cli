@@ -1,0 +1,85 @@
+--- a/runtime/asset-draw.ts
++++ b/runtime/asset-draw.ts
+@@ -32,7 +32,7 @@
+       rowParts?: readonly (Box | undefined)[];
+     })
+   | DrawableMesh
+-  | (AssetTextNode & { paragraph?: SkParagraph; cacheKey?: string })
++  | (AssetTextNode & { paragraph?: SkParagraph; cacheKey?: string; rowInk?: TextInk | null })
+   | (DrawableShape & { preparedPath?: SkPath; preparedPaint?: SkPaint; cacheKey?: string });
+ 
+ type DrawableShape = Exclude<AssetNode, { kind: 'group' | 'mesh' | 'text' }>;
+@@ -648,7 +648,14 @@
+     // Nodes on a mesh pin are drawn like a group's children, so they are prepared the same way.
+     if (node.kind === 'mesh') return node.pins ? { ...node, pins: node.pins.map((pin) => ({ ...pin, children: pin.children.map(withParts) })) } : node;
+     if (node.kind !== 'group') return node;
+-    const children = node.children.map(withParts);
++    const children = node.children.map((child) => {
++      // Literal labels have a fixed paragraph but no dynamic paragraph key. Measure their
++      // ink once with the drawing's own fonts; null records a label with no visible ink.
++      if (node.row && child.kind === 'text' && child.paragraph && typeof child.text === 'string' && !child.roll) {
++        return { ...child, rowInk: paragraphInk(child.paragraph, child.text, child, fontProvider) ?? null };
++      }
++      return withParts(child);
++    });
+     if (!node.row) return { ...node, children };
+     const rowParts = node.children.map((child) => (child.kind === 'image' && !asset.imageSlots?.[child.image] ? asset.imageInk?.[child.image] as Box | undefined : undefined));
+     return { ...node, children, rowParts };
+@@ -833,7 +840,7 @@
+   const paragraphs: (SkParagraph | undefined)[] = [];
+   const children = node.children as unknown as readonly RowChild[];
+   const { items, widest, bands } = rowItems(children, (value, fallback) => read(value, channels, fallback), (child, index, wide) => {
+-    const drawn = node.children[index] as AssetTextNode & { paragraph?: SkParagraph };
++    const drawn = node.children[index] as Extract<DrawableNode, { kind: 'text' }>;
+     const text = wide ? row.plate!.widest! : typeof drawn.text === 'string' ? drawn.text : stringValue(values, drawn.text.value);
+     if (drawn.roll && !wide) {
+       // A rolling count is placed between its old value's ink and its new one's, so at rest it is placed by the value it shows.
+@@ -845,6 +852,7 @@
+     if (!text) return undefined;
+     const paragraph = !wide && drawn.paragraph ? drawn.paragraph : makeParagraph(rollTextStyle(drawn), text, fonts);
+     if (!wide) paragraphs[index] = paragraph;
++    if (!wide && drawn.rowInk !== undefined) return drawn.rowInk ?? undefined;
+     const key = paragraphKey(rollTextStyle(drawn), text);
+     return cached(key === undefined ? undefined : `ink|${key}`, () => paragraphInk(paragraph, text, drawn, fonts));
+   }, (index) => node.rowParts?.[index], Boolean(row.plate?.widest));
+--- a/test/unit/asset-row.test.js
++++ b/test/unit/asset-row.test.js
+@@ -4,6 +4,7 @@
+ import test from 'node:test';
+ import { execute } from '../../src/cli.js';
+ import { loadCanvasKit } from '../../src/asset-text-layout.js';
++import { openAssetRaster } from '../../src/asset-canvaskit.js';
+ import { coinPng, tmp } from './helpers.js';
+ 
+ // A coin counter as a row: the coin and the count placed by their ink, 4 pt apart, on a pill sized for "+888". Nothing is placed by hand.
+@@ -182,3 +183,30 @@
+   const packed = JSON.parse(readFileSync(join(cwd, 'pinned.skmotion'), 'utf8'));
+   assert.deepEqual(packed.imageInk, { coin: [0.1667, 0.1667, 0.8333, 0.8333] });
+ });
++
++test('a moving row measures its literal label once but follows the bound count', async (t) => {
++  const kit = await loadCanvasKit();
++  const metrics = kit.Paragraph.prototype.getLineMetrics;
++  let reads = 0;
++  kit.Paragraph.prototype.getLineMetrics = function () { reads++; return metrics.call(this); };
++  t.after(() => { kit.Paragraph.prototype.getLineMetrics = metrics; });
++
++  const asset = counter();
++  const group = asset.artboard.nodes[0];
++  group.children[0] = { kind: 'text', text: 'Score', x: 0, y: 0, width: 64, fontSize: 14, fill: '#1D2B2A' };
++  group.x = 'position';
++  asset.channels.position = 90;
++  const raster = await openAssetRaster(asset, { width: 180, height: 120 });
++  t.after(() => raster.close());
++  const sample = (position, count) => raster.pixels({ position }, { count }).slice();
++  const initial = sample(90, '+3');
++  const first = reads;
++  assert.ok(first > 0);
++  const moved = sample(100, '+3');
++  assert.notDeepEqual(moved, initial);
++  assert.equal(reads, first, 'moving a row must not remeasure its labels');
++  assert.notDeepEqual(sample(90, '+17'), initial);
++  assert.equal(reads, first + 1, 'only the changed count needs new ink');
++  assert.deepEqual(sample(90, '+3'), initial);
++  assert.equal(reads, first + 1);
++});

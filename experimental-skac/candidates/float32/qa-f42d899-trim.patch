@@ -1,0 +1,55 @@
+diff --git a/runtime/asset-draw.ts b/runtime/asset-draw.ts
+index 332049d..a5e623a 100644
+--- a/runtime/asset-draw.ts
++++ b/runtime/asset-draw.ts
+@@ -720,10 +720,14 @@ function drawStroke(
+   'worklet';
+   const width = Math.min(4096, read(stroke.width, channels));
+   if (!(width > 0)) return;
++  // Skia takes float32 trim endpoints. Match its range before choosing
++  // the full-path fast path; CanvasKit rejects a full-span trim effect.
+   const start = Math.max(0, Math.min(1, read(stroke.trim?.start, channels)));
+   const end = Math.max(0, Math.min(1, read(stroke.trim?.end, channels, 1)));
+-  if (end <= start) return;
+-  const trimmed = start === 0 && end === 1 ? path : Skia.Path.Trim(path, start, end, false);
++  const scalarStart = Math.fround(start);
++  const scalarEnd = Math.fround(end);
++  if (!Number.isFinite(scalarStart) || !Number.isFinite(scalarEnd) || scalarEnd <= scalarStart) return;
++  const trimmed = scalarStart === 0 && scalarEnd === 1 ? path : Skia.Path.Trim(path, start, end, false);
+   if (!trimmed) return;
+   const record = paintRecord(key === undefined ? undefined : `stroke|${key}`);
+   const paint = record.paint;
+diff --git a/test/unit/asset-canvaskit.test.js b/test/unit/asset-canvaskit.test.js
+index 99b9425..3dfe66b 100644
+--- a/test/unit/asset-canvaskit.test.js
++++ b/test/unit/asset-canvaskit.test.js
+@@ -154,3 +154,29 @@ test('storyboard tiles match separate PNG frames for a replay of a packed asset'
+   const automatic = await run('storyboard', packed, commands, '--out=automatic.png');
+   assert.ok([99, 100, 180].every((t) => automatic.tiles.some((tile) => tile.t_ms === t)));
+ });
++
++test('a stroke stays drawn when an eased trim endpoint rounds to full in Skia', async () => {
++  const cwd = tmp('asset-canvaskit-trim-endpoint-');
++  const file = join(cwd, 'stroke.motion.json');
++  const draw = async (name, progress) => {
++    writeFileSync(file, JSON.stringify({
++      schema: 'skac.asset/1', name: 'TrimEndpoint',
++      artboard: { width: 100, height: 20, nodes: [{
++        kind: 'path', commands: [['M', 10, 10], ['L', 90, 10]],
++        stroke: { color: '#FF0000', width: 4, trim: { end: 'progress' } },
++      }] },
++      channels: { progress }, clips: { idle: { ms: 0, tracks: {} } },
++      machine: { schema: 'skac.machine/1', layers: [{ name: 'line', entry: 'idle', states: { idle: { clip: 'idle' } } }] },
++    }));
++    return pixels((await execute(['asset', 'frame', file, '--trace=0', '--size=100x20', '--background=#FFFFFF', `--out=${name}.png`], cwd)).file);
++  };
++  const full = await draw('full', 1);
++  const almostFull = await draw('almost', 1 - 2 ** -48);
++  const half = await draw('half', .5);
++  const blank = await draw('blank', 0);
++  assert.deepEqual(full.at(70, 10), [255, 0, 0, 255]);
++  for (let x = 5; x < 95; x++) assert.deepEqual(almostFull.at(x, 10), full.at(x, 10), `stroke pixel ${x}`);
++  assert.deepEqual(half.at(30, 10), [255, 0, 0, 255]);
++  assert.deepEqual(half.at(70, 10), [255, 255, 255, 255]);
++  assert.deepEqual(blank.at(30, 10), [255, 255, 255, 255]);
++});

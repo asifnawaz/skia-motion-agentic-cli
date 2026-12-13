@@ -1,0 +1,147 @@
+--- a/android/src/main/java/com/reactnative/skia/SurfaceFrameRateVote.java
++++ b/android/src/main/java/com/reactnative/skia/SurfaceFrameRateVote.java
+@@ -50,6 +50,7 @@
+     @Nullable
+     private Surface mSurface;
+     private boolean mVoting = false;
++    private int mFixedFrameRate = 0;
+     private boolean mIdleCheckPending = false;
+     // 0 before the first present on the surface.
+     private long mLastPresentNanos = 0;
+@@ -69,11 +70,25 @@
+             return;
+         }
+         mSurface = surface;
++        if (mFixedFrameRate > 0) vote();
++    }
++
++    /** An explicit cadence lasts until the owner clears it or the surface detaches. */
++    synchronized void setFixedFrameRate(int fps) {
++        int fixed = fps > 0 && fps <= 240 ? fps : 0;
++        if (fixed == mFixedFrameRate) return;
++        withdraw();
++        mHandler.removeCallbacks(mIdleCheck);
++        mIdleCheckPending = false;
++        mLastPresentNanos = 0;
++        mLastAnimatingNanos = 0;
++        mFixedFrameRate = fixed;
++        if (mSurface != null && fixed > 0) vote();
+     }
+ 
+     /** A frame was presented on the surface. */
+     synchronized void onFramePresented() {
+-        if (mSurface == null) {
++        if (mSurface == null || mFixedFrameRate > 0) {
+             return;
+         }
+         long now = System.nanoTime();
+@@ -104,7 +119,7 @@
+     }
+ 
+     private void vote() {
+-        float refreshRate = resolveMaxRefreshRate();
++        float refreshRate = mFixedFrameRate > 0 ? mFixedFrameRate : resolveMaxRefreshRate();
+         if (refreshRate <= 0 || !mSurface.isValid()) {
+             return;
+         }
+@@ -112,7 +127,9 @@
+             // This form only switches when the display can do so seamlessly,
+             // like the vote the window casts for its own views: a canvas
+             // animation is not worth a blank screen.
+-            mSurface.setFrameRate(refreshRate, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
++            mSurface.setFrameRate(refreshRate, mFixedFrameRate > 0
++                    ? Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
++                    : Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+             mVoting = true;
+         } catch (RuntimeException e) {
+             Log.w(TAG, "Could not vote the refresh rate, leaving it to the display", e);
+--- a/android/src/main/java/com/reactnative/skia/SkiaView.java
++++ b/android/src/main/java/com/reactnative/skia/SkiaView.java
+@@ -147,6 +147,10 @@
+         mBackingView = BackingViewKind.fromBackingView(value);
+     }
+ 
++    public void setFixedFrameRate(int fps) {
++        mFrameRateVote.setFixedFrameRate(fps);
++    }
++
+     public void setOpaque(boolean value) {
+         // The 10-bit format only has 2 bits of alpha: a canvas that got it is
+         // opaque whatever the prop says (see BackingViewKind.resolveOpaque).
+--- a/android/src/main/java/com/reactnative/skia/SkiaViewManager.java
++++ b/android/src/main/java/com/reactnative/skia/SkiaViewManager.java
+@@ -58,6 +58,11 @@
+         view.setBackingView(value);
+     }
+ 
++    @ReactProp(name = "androidFixedFrameRate", defaultInt = 0)
++    public void setAndroidFixedFrameRate(SkiaView view, int value) {
++        view.setFixedFrameRate(value);
++    }
++
+     @ReactProp(name = "androidOpaque")
+     public void setAndroidOpaque(SkiaView view, boolean value) {
+         view.setOpaque(value);
+--- a/src/specs/SkiaViewNativeComponent.ts
++++ b/src/specs/SkiaViewNativeComponent.ts
+@@ -1,6 +1,6 @@
+ /// <reference path="./CodegenTypes.d.ts" />
+ import { codegenNativeComponent, type ViewProps } from "react-native";
+-import type { WithDefault } from "react-native/Libraries/Types/CodegenTypes";
++import type { Int32, WithDefault } from "react-native/Libraries/Types/CodegenTypes";
+ 
+ // eslint-disable-next-line @typescript-eslint/ban-ts-comment
+ // @ts-ignore - pointerEvents needs to be redeclared for codegen to generate native bindings
+@@ -14,6 +14,7 @@
+     "TextureView" | "SurfaceView" | "HardwareBufferView",
+     "TextureView"
+   >;
++  androidFixedFrameRate?: WithDefault<Int32, 0>;
+   androidOpaque?: WithDefault<boolean, false>;
+   androidZOrderOnTop?: WithDefault<boolean, false>;
+   androidZOrderMediaOverlay?: WithDefault<boolean, false>;
+--- a/src/views/android.ts
++++ b/src/views/android.ts
+@@ -14,6 +14,7 @@
+ export interface AndroidNativeProps {
+   androidBackingView: AndroidBackingView;
+   androidOpaque: boolean;
++  androidFixedFrameRate: number;
+   androidZOrderOnTop: boolean;
+   androidZOrderMediaOverlay: boolean;
+ }
+@@ -23,6 +24,7 @@
+ type AndroidOptions = Partial<{
+   backingView: AndroidBackingView;
+   opaque: boolean;
++  fixedFrameRate: number;
+   zOrderOnTop: boolean;
+   zOrderMediaOverlay: boolean;
+ }>;
+@@ -75,11 +77,14 @@
+   props: BackingViewProps
+ ): AndroidNativeProps => {
+   const backingView = resolveBackingView(props.android);
+-  const { zOrderOnTop, zOrderMediaOverlay } = options(props.android);
++  const { zOrderOnTop, zOrderMediaOverlay, fixedFrameRate } = options(props.android);
+   const surfaceView = backingView === "SurfaceView";
+   return {
+     androidBackingView: backingView,
+     androidOpaque: resolveOpaque(props),
++    androidFixedFrameRate: surfaceView && typeof fixedFrameRate === "number" &&
++      Number.isInteger(fixedFrameRate) && fixedFrameRate > 0 && fixedFrameRate <= 240
++      ? fixedFrameRate : 0,
+     androidZOrderOnTop: surfaceView && !!zOrderOnTop,
+     androidZOrderMediaOverlay: surfaceView && !!zOrderMediaOverlay,
+   };
+--- a/src/views/types.ts
++++ b/src/views/types.ts
+@@ -31,6 +31,8 @@
+    * views do not apply to it.
+    */
+   backingView: "SurfaceView";
++  /** Android 11+: fixed content cadence while playing. Omit or use 0 when paused. */
++  fixedFrameRate?: number;
+   /**
+    * Declares that the canvas covers every pixel of its bounds, so the
+    * compositor skips blending the layer and can show it through a hardware

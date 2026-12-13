@@ -1,0 +1,475 @@
+--- a/runtime/mobile.tsx
++++ b/runtime/mobile.tsx
+@@ -289,7 +289,7 @@
+ 
+ /** Paint channels already sampled (motionClipChannels, or a host's own) into the supplied Skia canvas. */
+ export function drawMotionPose(
+-  canvas: SkCanvas, asset: LoadedMotionAsset, channels: Pose['channels'], options: MotionClipOptions,
++  canvas: SkCanvas, asset: LoadedMotionAsset, channels: Pose['channels'], options: MotionClipOptions, retained?: Map<number, ReturnType<typeof createPicture>>,
+ ): void {
+   'worklet';
+   const text: Record<string, string | number> = {};
+@@ -297,7 +297,7 @@
+     const value = options.text?.[key] ?? options.numbers?.[key] ?? asset.machine.values?.[key]?.default;
+     if (typeof value === 'string' || typeof value === 'number') text[key] = value;
+   }
+-  drawAsset(canvas, asset.drawing, channels, options.width, options.height, asset.images, text, options);
++  drawAsset(canvas, asset.drawing, channels, options.width, options.height, asset.images, text, options, retained);
+ }
+ 
+ /** Sample one named clip at absolute local time and paint into the supplied Skia canvas. */
+@@ -416,10 +416,13 @@
+       if (typeof value === 'string' || typeof value === 'number') values[name] = value;
+     }
+     if (memo.picture && memo.inputs === inputs && sameRecord(memo.channels, channels) && sameRecord(memo.values, values)) return memo.picture;
++    const trace = (globalThis as any).__skacGlowAB;
++    const began = trace ? performance.now() : 0;
+     memo.picture = createPicture(
+       (canvas) => drawAsset(canvas, asset.drawing, channels, options.width, options.height, asset.images, values, options),
+       Skia.XYWHRect(0, 0, options.width, options.height),
+     );
++    if (trace && trace.stats.length < 400) trace.stats.push(performance.now() - began);
+     memo.inputs = inputs;
+     memo.channels = channels;
+     memo.values = values;
+--- a/runtime/asset-draw.ts
++++ b/runtime/asset-draw.ts
+@@ -2,7 +2,7 @@
+ import { fitFontSize, wordRanges } from './asset-words';
+ import {
+   BlendMode, BlurStyle, ClipOp, FilterMode, MipmapMode, PaintStyle, Skia, StrokeCap, StrokeJoin, TextAlign, TextDirection, TileMode, VertexMode,
+-  type SkCanvas, type SkData, type SkImage, type SkPaint, type SkParagraph, type SkPath, type SkRect, type SkRRect, type SkShader, type SkTypeface,
++  type SkCanvas, type SkPicture, type SkData, type SkImage, type SkPaint, type SkParagraph, type SkPath, type SkRect, type SkRRect, type SkShader, type SkTypeface,
+   type SkTypefaceFontProvider,
+ } from 'react-native-skia';
+ import { MAX_FEATHER, resolveAssetColor, resolveAssetFonts, usedAssetImages, type AssetNode, type AssetBlend, type AssetStroke, type AssetTextNode, type DrawableMotionAsset, type LinearGradient, type MotionAsset, type PathCommand } from './asset';
+@@ -26,10 +26,12 @@
+ type DrawableNode =
+   | (Omit<Extract<AssetNode, { kind: 'group' }>, 'children'> & {
+       children: readonly DrawableNode[];
++      retained?: { id: number; bounds: Box };
+       preparedClip?: SkPath;
++      layerBounds?: Box;
+       cacheKey?: string;
+       /** A row's embedded images' ink, as fractions of their boxes, by child; none for a host image slot. */
+-      rowParts?: readonly (Box | undefined)[];
++      rowParts?: Readonly<Partial<Record<number, Box>>>;
+     })
+   | DrawableMesh
+   | (AssetTextNode & { paragraph?: SkParagraph; cacheKey?: string })
+@@ -109,15 +111,18 @@
+  */
+ function cached<T>(key: string | undefined, make: () => T): T {
+   'worklet';
+-  if (key === undefined) return make();
++  const counts = (globalThis as any).__skacKeyCounts as number[] | undefined;
++  if (key === undefined) { if (counts) counts[2]++; return make(); }
+   const holder = globalThis as unknown as { __skiaMotionCache?: CacheStore };
+   const store = holder.__skiaMotionCache ?? (holder.__skiaMotionCache = new Map());
+   if (store.has(key)) {
++    if (counts) counts[0]++;
+     const hit = store.get(key) as T;
+     store.delete(key);
+     store.set(key, hit);
+     return hit;
+   }
++  if (counts) counts[1]++;
+   const value = make();
+   if (store.size >= CACHE_LIMIT) store.delete(store.keys().next().value as string);
+   store.set(key, value);
+@@ -271,7 +276,24 @@
+   return paint;
+ }
+ 
+-function preparePaint(node: DrawableShape, palette: Palette): SkPaint | undefined {
++/** A temporary per-asset dedup index. Cap entries and key storage; excess entries draw normally. */
++function preparationPool<T>() {
++  const entries = new Map<string, T>();
++  let keyUnits = 0;
++  const maxEntries = 512, maxKeyUnits = 64 * 1024;
++  return (key: string, make: () => T): T => {
++    const hit = entries.get(key);
++    if (hit !== undefined) return hit;
++    const item = make();
++    if (entries.size < maxEntries && key.length <= maxKeyUnits - keyUnits) {
++      entries.set(key, item);
++      keyUnits += key.length; // UTF-16 code units, not a claim about native object memory.
++    }
++    return item;
++  };
++}
++
++function preparePaint(node: DrawableShape, palette: Palette, fixedPaints: ReturnType<typeof preparationPool<SkPaint>>): SkPaint | undefined {
+   if (typeof node.opacity === 'string' || node.opacity === 0) return undefined;
+   if (node.kind !== 'image') {
+     if (typeof node.feather === 'string') return undefined;
+@@ -281,7 +303,12 @@
+       return undefined;
+     }
+   }
+-  return makePaint(node, node.opacity ?? 1, {}, palette);
++  if (node.kind === 'image') return undefined; // image paints are built by the image branch
++  const alpha = node.opacity ?? 1;
++  const feather = Math.min(MAX_FEATHER, Math.max(0, typeof node.feather === "number" ? node.feather : 0));
++  // Geometry, translation, and blending are handled elsewhere. Prepared paint is never mutated.
++  const key = JSON.stringify([node.fill, alpha, feather]);
++  return fixedPaints(key, () => makePaint(node, alpha, {}, palette));
+ }
+ 
+ function meshTextureCoords(node: MeshNode | DrawableMesh, image: SkImage): Point[] {
+@@ -525,29 +552,140 @@
+   });
+ }
+ 
++/** Conservative extent before rendering. Unknown/dynamic geometry keeps the full-layer path.
++ * For a Bézier path its control points enclose the curve. Include stroke joins and feathering.
++ */
++function fixedShapeBounds(node: DrawableNode): Box | undefined {
++  const extent = (n: string | number | undefined, fallback: number) => n === undefined ? fallback : typeof n === 'number' ? n : undefined;
++  if (node.kind === 'group') {
++    if (!node.layerBounds || node.anchor || typeof node.blur === 'string') return undefined;
++    const x = extent(node.x, 0), y = extent(node.y, 0), sx = extent(node.scaleX, 1), sy = extent(node.scaleY, 1), rotation = extent(node.rotation, 0);
++    if (x === undefined || y === undefined || sx === undefined || sy === undefined || rotation === undefined) return undefined;
++    const [l, t, r, b] = node.layerBounds;
++    const a = rotation * Math.PI / 180, cos = Math.cos(a), sin = Math.sin(a);
++    const corners = [[l, t], [l, b], [r, t], [r, b]].map(([u, v]) => [
++      x + u! * sx * cos - v! * sy * sin,
++      y + u! * sx * sin + v! * sy * cos,
++    ]);
++    // Layer filters are in the group's local space, before its transform.
++    return [Math.min(...corners.map((p) => p[0]!)), Math.min(...corners.map((p) => p[1]!)),
++      Math.max(...corners.map((p) => p[0]!)), Math.max(...corners.map((p) => p[1]!))];
++  }
++  if (node.kind === 'mesh' || node.kind === 'text') return undefined;
++  const feather = node.kind === 'image' ? 0 : extent(node.feather, 0);
++  if (feather === undefined) return undefined;
++  let pad = 4 * feather + 4;
++  if (node.kind === 'path') {
++    const stroke = extent(node.stroke?.width, 0);
++    if (stroke === undefined || !node.preparedPath) return undefined;
++    pad += stroke * 4;
++    let l = Infinity, t = Infinity, r = -Infinity, b = -Infinity;
++    for (const [, ...xy] of node.commands) for (let i = 0; i < xy.length; i += 2) {
++      const x = xy[i] as number, y = xy[i + 1] as number;
++      l = Math.min(l, x); r = Math.max(r, x); t = Math.min(t, y); b = Math.max(b, y);
++    }
++    return Number.isFinite(l + t + r + b) ? [l - pad, t - pad, r + pad, b + pad] : undefined;
++  }
++  const x = extent(node.x, 0), y = extent(node.y, 0), w = extent(node.width, 0), h = extent(node.height, 0);
++  if (x === undefined || y === undefined || w === undefined || h === undefined || w <= 0 || h <= 0) return undefined;
++  return [x - pad, y - pad, x + w + pad, y + h + pad];
++}
++
++function fixedGroupBounds(children: readonly DrawableNode[], blur: number): Box | undefined {
++  let union: Box | undefined;
++  for (const child of children) {
++    const b = fixedShapeBounds(child);
++    if (!b) return undefined;
++    union = union ? [Math.min(union[0], b[0]), Math.min(union[1], b[1]), Math.max(union[2], b[2]), Math.max(union[3], b[3])] : b;
++  }
++  if (!union) return undefined;
++  const pad = blur > 0 ? 4 * blur + 4 : 0;
++  return [union[0] - pad, union[1] - pad, union[2] + pad, union[3] + pad];
++}
++
++// Benchmark candidate: stable vector command lists, not rasterised textures.
++const staticIds = new Map<string, number>();
++let staticKeyBytes = 0;
++function retainedGroup(source: Extract<AssetNode, {kind:'group'}>, children: readonly DrawableNode[], palette: Palette, keys: Set<string>) {
++  if (source.row || source.repeat) return;
++  let shapes = 0;
++  const fixed = (n: AssetNode): boolean => {
++    if (n.kind === 'image' || n.kind === 'mesh' || n.kind === 'text') return false;
++    if (n.blend || (n.kind === 'group' && (n.anchor || n.row || n.repeat || n.blur))) return false;
++    const stable = (o: unknown): boolean => {
++      if (typeof o === 'string') return !keys.has(o);
++      if (typeof o !== 'object' || o === null) return true;
++      return Object.values(o).every(stable);
++    };
++    if (n.kind === 'group') {
++      const {children, ...own} = n;
++      return stable(own) && children.every(fixed);
++    }
++    shapes++;
++    return stable(n);
++  };
++  if (!source.children.every(fixed) || shapes < 3 || shapes > 96) return;
++  const bounds = fixedGroupBounds(children, 0);
++  if (!bounds) return;
++  const key = JSON.stringify([source.children, palette]);
++  let id = staticIds.get(key);
++  if (id === undefined) {
++    if (staticIds.size >= 256 || staticKeyBytes + key.length * 2 > 384 * 1024) return;
++    staticKeyBytes += key.length * 2;
++    id = staticIds.size;
++    staticIds.set(key, id);
++  }
++  return {id, bounds};
++}
++
++type RetainedCache = Map<number, SkPicture>;
++// Scratch control: only one fixture and one fixed set of host fonts per generation.
++let testScope: string | undefined;
++let testKeys = new Map<string,string>();
++export function setStableTestKeys(scope?: string) { testScope=scope; testKeys=new Map(); }
++function nextDrawKey(node: AssetNode) {
++  if (!testScope || node.kind === 'mesh' || node.kind === 'image') return `n${nextNodeKey++}`;
++  // Reuse a cache identity only for exact authored content. Dynamic channel values are still drawn each tick.
++  const key = JSON.stringify(node);
++  let id = testKeys.get(key);
++  if (id === undefined) {
++    if (testKeys.size >= 2048) return `n${nextNodeKey++}`;
++    id=`probe-${testScope}-${testKeys.size}`;testKeys.set(key,id);
++  }
++  return id;
++}
+ function prepareNode(
+   node: AssetNode, images: AssetImages, shaders: Record<string, SkShader>, shadersByImage: Map<SkImage, SkShader>,
+-  provider: SkTypefaceFontProvider | undefined, textBindings: Set<string>, palette: Palette,
++  provider: SkTypefaceFontProvider | undefined, textBindings: Set<string>, palette: Palette, fixedPaths: ReturnType<typeof preparationPool<SkPath>>, fixedPaints: ReturnType<typeof preparationPool<SkPaint>>, keys: Set<string>,
+ ): DrawableNode {
+   if (node.kind === 'text') {
+     const { text } = node;
+     if (typeof text === 'string') return {
+       ...node, paragraph: makeParagraph(node, text, provider),
+-      ...((node.glow || node.wordMark || typeof node.opacity === 'string') && { cacheKey: `n${nextNodeKey++}` }),
++      ...((node.glow || node.wordMark || typeof node.opacity === 'string') && { cacheKey: nextDrawKey(node) }),
+     };
+     textBindings.add(text.value);
+     if (node.roll) textBindings.add(node.roll.from);
+-    return { ...node, cacheKey: `n${nextNodeKey++}` };
++    return { ...node, cacheKey: nextDrawKey(node) };
+   }
+   const commands = node.kind === 'group' ? node.clip : node.kind === 'path' ? node.commands : undefined;
+-  const prepared = commands?.every(([, ...coordinates]) => coordinates.every((value) => typeof value === 'number'))
+-    ? makePath(commands, {})
+-    : undefined;
++  let prepared: SkPath | undefined;
++  if (commands?.every(([, ...coordinates]) => coordinates.every((value) => typeof value === 'number'))) {
++    // Intern exact local-space geometry only. Position, paint, opacity and clipping remain per draw.
++    // The temporary index is scoped to this asset preparation, not a global native-object cache.
++    const key = JSON.stringify(commands);
++    prepared = fixedPaths(key, () => makePath(commands, {}));
++  }
+   if (node.kind === 'group') {
+     if (node.repeat) textBindings.add(node.repeat.count.value);
+     const { points: _points, ...drawing } = node;
+-    return { ...drawing, preparedClip: prepared, ...((node.row || node.repeat || node.blend || node.blur !== undefined || typeof node.opacity === 'string' || (node.clip && !prepared)) && { cacheKey: `n${nextNodeKey++}` }), children: node.children.map((child) =>
+-      prepareNode(child, images, shaders, shadersByImage, provider, textBindings, palette)) };
++    const children = node.children.map((child) => prepareNode(child, images, shaders, shadersByImage, provider, textBindings, palette, fixedPaths, fixedPaints, keys));
++    const layerBounds = !node.row && !node.repeat && typeof node.blur !== 'string' ? fixedGroupBounds(children, node.blur ?? 0) : undefined;
++    const usesLayer = node.opacity !== undefined && node.opacity !== 1;
++    const retained = retainedGroup(node, children, palette, keys);
++    return { ...drawing, ...(retained && { retained }), ...(prepared && { preparedClip: prepared }), ...(layerBounds && { layerBounds }),
++      ...((node.row || node.repeat || node.blend || node.blur !== undefined || usesLayer || (node.clip && !prepared)) && { cacheKey: nextDrawKey(node) }),
++      children };
+   }
+   if (node.kind === 'mesh') {
+     const image = images[node.image];
+@@ -558,23 +696,28 @@
+     }
+     const pins = node.pins && Object.values(node.pins).filter((pin) => pin.children?.length).map((pin) => ({
+       ...pin,
+-      children: pin.children!.map((child) => prepareNode(child, images, shaders, shadersByImage, provider, textBindings, palette)),
++      children: pin.children!.map((child) => prepareNode(child, images, shaders, shadersByImage, provider, textBindings, palette, fixedPaths, fixedPaints, keys)),
+     }));
+     let positionChannels: Set<string> | undefined;
+     for (const [x, y] of node.vertices) {
+       if (typeof x === 'string') (positionChannels ??= new Set<string>()).add(x);
+       if (typeof y === 'string') (positionChannels ??= new Set<string>()).add(y);
+     }
++    const { pins: _sourcePins, ...drawing } = node;
+     return {
+-      ...node, pins, cacheKey: `n${nextNodeKey++}`,
+-      fixedPositions: positionChannels ? undefined : node.vertices.map((vertex) => meshPosition(vertex, {})),
+-      positionChannels: positionChannels && Array.from(positionChannels),
+-      textureCoords: image ? meshTextureCoords(node, image) : undefined,
++      ...drawing, ...(pins?.length && { pins }), cacheKey: nextDrawKey(node),
++      ...(positionChannels
++        ? { positionChannels: Array.from(positionChannels) }
++        : { fixedPositions: node.vertices.map((vertex) => meshPosition(vertex, {})) }),
++      ...(image && { textureCoords: meshTextureCoords(node, image) }),
+     };
+   }
+-  if (node.kind === 'image') return { ...node, cacheKey: `n${nextNodeKey++}` };
++  if (node.kind === 'image') return { ...node, cacheKey: nextDrawKey(node) };
+   // Every shape gets a key: an animated fill or any stroke reuses one paint per node instead of making one each frame.
+-  return { ...node, preparedPath: prepared, preparedPaint: preparePaint(node, palette), cacheKey: `n${nextNodeKey++}` };
++  // Leave optional native handles absent. Some Worklets versions mistake an explicit
++  // undefined deep inside the capture for a cyclic reference.
++  const paint = preparePaint(node, palette, fixedPaints);
++  return { ...node, ...(prepared && { preparedPath: prepared }), ...(paint && { preparedPaint: paint }), cacheKey: nextDrawKey(node) };
+ }
+ 
+ declare const __DEV__: boolean | undefined;
+@@ -650,10 +793,17 @@
+     if (node.kind !== 'group') return node;
+     const children = node.children.map(withParts);
+     if (!node.row) return { ...node, children };
+-    const rowParts = node.children.map((child) => (child.kind === 'image' && !asset.imageSlots?.[child.image] ? asset.imageInk?.[child.image] as Box | undefined : undefined));
+-    return { ...node, children, rowParts };
++    const rowParts: Partial<Record<number, Box>> = {};
++    node.children.forEach((child, index) => {
++      const ink = child.kind === 'image' && !asset.imageSlots?.[child.image] ? asset.imageInk?.[child.image] : undefined;
++      if (ink) rowParts[index] = ink as Box;
++    });
++    return { ...node, children, ...(Object.keys(rowParts).length && { rowParts }) };
+   };
+-  const nodes = asset.artboard.nodes.map((node) => withParts(prepareNode(node, images, shaders, shadersByImage, fontProvider, textBindings, palette)));
++  const fixedPaths = preparationPool<SkPath>();
++  const fixedPaints = preparationPool<SkPaint>();
++  const keys = new Set(Object.keys(asset.channels));
++  const nodes = asset.artboard.nodes.map((node) => withParts(prepareNode(node, images, shaders, shadersByImage, fontProvider, textBindings, palette, fixedPaths, fixedPaints, keys)));
+   return {
+     channels: asset.channels, artboard: { ...asset.artboard, nodes }, meshShaders: shaders, imageShaders: imageShaders(images),
+     ...(fontProvider && { fontProvider }),
+@@ -871,7 +1021,7 @@
+ }
+ 
+ /** Composite a layer once so overlapping children do not become more opaque than their group. */
+-function saveOpacityLayer(canvas: SkCanvas, alpha: number, key?: string, blend?: AssetBlend, sigma = 0): void {
++function saveOpacityLayer(canvas: SkCanvas, alpha: number, key?: string, blend?: AssetBlend, sigma = 0, bounds?: SkRect): void {
+   'worklet';
+   const record = paintRecord(key === undefined ? undefined : `layer|${key}`);
+   const paint = record.paint;
+@@ -883,7 +1033,36 @@
+     else if (record.blur) paint.setImageFilter(null);
+     record.blur = sigma;
+   }
+-  canvas.saveLayer(paint);
++  canvas.saveLayer(paint, bounds);
++}
++
++/** Use measured glyph ink, not a guessed advance box. Backends without glyph visits keep the old unbounded path. */
++function measuredGlowBounds(paragraph: SkParagraph, key: string | undefined): Box | undefined {
++  'worklet';
++  return cached(key, () => {
++    const visit = (paragraph as unknown as WithVisit).extendedVisit;
++    if (typeof visit !== 'function') return undefined;
++    let l = Infinity, t = Infinity, r = -Infinity, b = -Infinity;
++    try {
++      visit.call(paragraph, (_line, run) => {
++        if (!run) return;
++        for (let i = 0; i < run.glyphs.length; i++) {
++          const p = run.positions[i]!, ink = run.bounds[i]!;
++          const x = p.x + run.origin.x + ink.x, y = p.y + run.origin.y + ink.y;
++          l = Math.min(l, x); t = Math.min(t, y);
++          r = Math.max(r, x + ink.width); b = Math.max(b, y + ink.height);
++        }
++      });
++    } catch { return undefined; }
++    return r > l && b > t && Number.isFinite(l + t + r + b) ? [l, t, r, b] : undefined;
++  });
++}
++
++type RetainedGlow = { text: string; x: number; y: number; alpha: number; sigma: number; picture: SkPicture };
++type GlowExperiment = { enabled: boolean; hits: number; builds: number; stats: number[]; entries: Map<string, RetainedGlow> };
++function glowExperiment(): GlowExperiment | undefined {
++  'worklet';
++  return (globalThis as typeof globalThis & { __skacGlowAB?: GlowExperiment }).__skacGlowAB;
+ }
+ 
+ function paintTextGlow(canvas: SkCanvas, node: AssetTextNode & { cacheKey?: string }, text: string, channels: Channels, x: number, y: number,
+@@ -896,8 +1075,40 @@
+   if (!alpha) return;
+   const sigma = Math.min(MAX_FEATHER, Math.max(0, read(glow.sigma, channels)));
+   const layer = alpha < 1 || sigma > 0;
+-  if (layer) saveOpacityLayer(canvas, alpha, node.cacheKey === undefined ? undefined : `glow|${node.cacheKey}`, undefined, sigma);
+-  makeParagraph({ ...node, fill: glow.color, gradient: undefined, cacheKey: node.cacheKey === undefined ? undefined : `glow|${node.cacheKey}` }, text, fonts).paint(canvas, x + read(glow.x, channels), y + read(glow.y, channels));
++  const experiment = glowExperiment();
++  const key = node.cacheKey === undefined ? undefined : `glow|${node.cacheKey}`;
++  const gx = x + read(glow.x, channels), gy = y + read(glow.y, channels);
++  const hit = experiment?.enabled && layer && key !== undefined ? experiment.entries.get(key) : undefined;
++  if (hit && hit.text === text && hit.x === gx && hit.y === gy && hit.alpha === alpha && hit.sigma === sigma) {
++    experiment!.hits++;
++    canvas.drawPicture(hit.picture);
++    return;
++  }
++  const style = { ...node, fill: glow.color, gradient: undefined, cacheKey: key };
++  const paragraph = makeParagraph(style, text, fonts);
++  const k = paragraphKey(style, text);
++  const box = layer ? measuredGlowBounds(paragraph, k === undefined ? undefined : `glow-bounds|${k}`) : undefined;
++  const pad = 4 * sigma + 4;
++  const bounds = box ? rectOf(key, gx + box[0] - pad, gy + box[1] - pad,
++    box[2] - box[0] + pad * 2, box[3] - box[1] + pad * 2).rect : undefined;
++  // Keep only measured, constant eligible glows. This stores commands, not pixels or GPU images.
++  if (experiment?.enabled && key !== undefined && bounds && !hit && experiment.entries.size < 32 &&
++      typeof node.x === 'number' && typeof node.y === 'number' &&
++      [glow.opacity, glow.sigma, glow.x, glow.y].every((v) => typeof v !== 'string')) {
++    const recorder = Skia.PictureRecorder();
++    const target = recorder.beginRecording(bounds);
++    saveOpacityLayer(target, alpha, key, undefined, sigma, bounds);
++    paragraph.paint(target, gx, gy);
++    target.restore();
++    const picture = recorder.finishRecordingAsPicture();
++    recorder.dispose();
++    experiment.entries.set(key, { text, x: gx, y: gy, alpha, sigma, picture });
++    experiment.builds++;
++    canvas.drawPicture(picture);
++    return;
++  }
++  if (layer) saveOpacityLayer(canvas, alpha, key, undefined, sigma, bounds);
++  paragraph.paint(canvas, gx, gy);
+   if (layer) canvas.restore();
+ }
+ 
+@@ -944,7 +1155,7 @@
+ 
+ function drawNodes(
+   canvas: SkCanvas, nodes: readonly DrawableNode[], channels: Channels, images: AssetImages, shaders: DrawShaders,
+-  values: TextValues, fonts: SkTypefaceFontProvider | undefined, palette: Palette, layout?: ReturnType<typeof fitAsset>,
++  values: TextValues, fonts: SkTypefaceFontProvider | undefined, palette: Palette, layout?: ReturnType<typeof fitAsset>, retained?: RetainedCache,
+ ): void {
+   'worklet';
+   for (const node of nodes) {
+@@ -959,7 +1170,11 @@
+       if (node.clip) canvas.clipPath(node.preparedClip ?? makePath(node.clip, channels, node.cacheKey), ClipOp.Intersect, true);
+       const sigma = Math.min(MAX_FEATHER, Math.max(0, read(node.blur, channels)));
+       const layer = alpha < 1 || sigma > 0 || node.blend !== undefined;
+-      if (layer) saveOpacityLayer(canvas, alpha, node.cacheKey, node.blend, sigma);
++      if (layer) {
++        const box = node.layerBounds;
++        const bounds = box ? rectOf(node.cacheKey, box[0], box[1], box[2] - box[0], box[3] - box[1]).rect : undefined;
++        saveOpacityLayer(canvas, alpha, node.cacheKey, node.blend, sigma, bounds);
++      }
+       if (node.row) {
+         const { moves, paragraphs } = layoutRow(canvas, node as RowGroup, channels, values, fonts, palette);
+         node.children.forEach((child, index) => {
+@@ -992,7 +1207,19 @@
+           drawNodes(canvas, node.children, channels, images, shaders, values, fonts, palette);
+           canvas.restore();
+         }
+-      } else drawNodes(canvas, node.children, channels, images, shaders, values, fonts, palette);
++      } else if (retained && node.retained) {
++        const {id, bounds:[l,t,r,b]} = node.retained;
++        let picture = retained.get(id);
++        if (!picture && retained.size < 128) {
++          const recorder = Skia.PictureRecorder();
++          const target = recorder.beginRecording(Skia.XYWHRect(l,t,r-l,b-t));
++          drawNodes(target, node.children, channels, images, shaders, values, fonts, palette);
++          picture = recorder.finishRecordingAsPicture();
++          retained.set(id, picture);
++        }
++        if (picture) canvas.drawPicture(picture);
++        else drawNodes(canvas, node.children, channels, images, shaders, values, fonts, palette);
++      } else drawNodes(canvas, node.children, channels, images, shaders, values, fonts, palette, undefined, retained);
+       if (layer) canvas.restore();
+       canvas.restore();
+       continue;
+@@ -1083,7 +1310,7 @@
+ /** Draw the resolved pose inside a viewport, preserving artboard coordinates and aspect ratio. */
+ export function drawAsset(
+   canvas: SkCanvas, asset: DrawableAsset, pose: Channels, width: number, height: number,
+-  images: AssetImages = {}, values: TextValues = {}, options?: AssetLayoutOptions,
++  images: AssetImages = {}, values: TextValues = {}, options?: AssetLayoutOptions, retained?: RetainedCache,
+ ): void {
+   'worklet';
+   if (width <= 0 || height <= 0) return;
+@@ -1100,6 +1327,6 @@
+     : Skia.XYWHRect(0, 0, board.width, board.height);
+   canvas.clipRect(bounds, ClipOp.Intersect, true);
+   drawNodes(canvas, board.nodes, { ...asset.channels, ...pose }, images, { mesh: asset.meshShaders ?? {}, image: asset.imageShaders ?? {} },
+-    values, asset.fontProvider, asset.palette ?? {}, layout);
++    values, asset.fontProvider, asset.palette ?? {}, layout, retained);
+   canvas.restore();
+ }

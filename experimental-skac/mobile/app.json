@@ -1,0 +1,10 @@
+{
+  "expo": {
+    "name": "Skac Example Lab",
+    "slug": "skac-example-lab",
+    "scheme": "skac-example-lab",
+    "android": {
+      "package": "org.example.skaclab"
+    }
+  }
+}

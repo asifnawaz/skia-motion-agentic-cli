@@ -1,0 +1,18 @@
+import { deepStrictEqual, equal, strictEqual } from 'node:assert';
+import { encodeHandoffArtboard, decodeHandoffArtboard } from './geometry-wire.mjs';
+const host={toJSON(){throw Error('native object should never be serialised');}};
+const commands=Array.from({length:20},(_,i)=>i ? ['L',i+.1111111111111111,'position'] : ['M',0,1]);
+const vertex=[11.0044,22.9933,0.1,0.7], vertices=Array.from({length:20},()=>vertex);
+const shape={kind:'path',commands,preparedPath:host};
+const mesh={kind:'mesh',vertices,pins:[{children:[shape]}]};
+const art={width:200,height:120,nodes:[shape,{kind:'group',clip:commands,children:[mesh]}]};
+const copy=encodeHandoffArtboard(art);
+equal(typeof copy.nodes[0].commands,'string');
+equal(typeof copy.nodes[1].children[0].vertices,'string');
+strictEqual(copy.nodes[0].preparedPath,host);
+strictEqual(art.nodes[0].commands,commands);
+decodeHandoffArtboard(copy);
+deepStrictEqual(copy,art);
+const small={nodes:[{kind:'path',commands:[['M',0,0]]}]};
+deepStrictEqual(encodeHandoffArtboard(small),small);
+console.log('Exact geometry and in-place reconstruction; native handles untouched; small graphs unchanged.');
