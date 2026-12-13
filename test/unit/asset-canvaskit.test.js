@@ -154,3 +154,29 @@ test('storyboard tiles match separate PNG frames for a replay of a packed asset'
   const automatic = await run('storyboard', packed, commands, '--out=automatic.png');
   assert.ok([99, 100, 180].every((t) => automatic.tiles.some((tile) => tile.t_ms === t)));
 });
+
+test('a stroke stays drawn when an eased trim endpoint rounds to full in Skia', async () => {
+  const cwd = tmp('asset-canvaskit-trim-endpoint-');
+  const file = join(cwd, 'stroke.motion.json');
+  const draw = async (name, progress) => {
+    writeFileSync(file, JSON.stringify({
+      schema: 'skac.asset/1', name: 'TrimEndpoint',
+      artboard: { width: 100, height: 20, nodes: [{
+        kind: 'path', commands: [['M', 10, 10], ['L', 90, 10]],
+        stroke: { color: '#FF0000', width: 4, trim: { end: 'progress' } },
+      }] },
+      channels: { progress }, clips: { idle: { ms: 0, tracks: {} } },
+      machine: { schema: 'skac.machine/1', layers: [{ name: 'line', entry: 'idle', states: { idle: { clip: 'idle' } } }] },
+    }));
+    return pixels((await execute(['asset', 'frame', file, '--trace=0', '--size=100x20', '--background=#FFFFFF', `--out=${name}.png`], cwd)).file);
+  };
+  const full = await draw('full', 1);
+  const almostFull = await draw('almost', 1 - 2 ** -48);
+  const half = await draw('half', .5);
+  const blank = await draw('blank', 0);
+  assert.deepEqual(full.at(70, 10), [255, 0, 0, 255]);
+  for (let x = 5; x < 95; x++) assert.deepEqual(almostFull.at(x, 10), full.at(x, 10), `stroke pixel ${x}`);
+  assert.deepEqual(half.at(30, 10), [255, 0, 0, 255]);
+  assert.deepEqual(half.at(70, 10), [255, 255, 255, 255]);
+  assert.deepEqual(blank.at(30, 10), [255, 255, 255, 255]);
+});

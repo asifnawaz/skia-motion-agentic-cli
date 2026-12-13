@@ -1,5 +1,19 @@
 # Contributing
 
+## Working copies
+
+Use the main checkout as the normal working copy and GitHub `main` as the
+source of truth for supported code. Use a short-lived branch and PR, not a
+second checkout, unless parallel work genuinely needs isolation.
+
+Before retiring a temporary worktree, check its tracked, staged, untracked
+and ignored files and verify its useful commits on the remote. Integrate
+tested changes; keep independent experiments in labelled branches with
+reproduction notes and a clear disposition. Do not commit local data, build
+products or credentials. Preserve unique receipts separately. Once the work
+is verified and no process uses the checkout, use `git worktree remove`
+without force. Do not delete a dirty worktree or prune its only recovery ref.
+
 ## Commits
 
 Use conventional commits. The prefix decides the next version:
