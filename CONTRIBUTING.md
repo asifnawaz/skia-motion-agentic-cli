@@ -3,8 +3,11 @@
 ## Working copies
 
 Use the main checkout as the normal working copy and GitHub `main` as the
-source of truth for supported code. Use a short-lived branch and PR, not a
-second checkout, unless parallel work genuinely needs isolation.
+source of truth for supported code. Use a short-lived branch and PR, not a second checkout, for ordinary work.
+If experiments need isolation, keep one reusable experiment worktree per
+repository and iterate there. Checkpoint useful changes in labelled commits
+and keep test evidence in one results location before switching experiments.
+Reuse the build cache; retire superseded generated outputs after verification.
 
 Before retiring a temporary worktree, check its tracked, staged, untracked
 and ignored files and verify its useful commits on the remote. Integrate
