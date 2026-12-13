@@ -1,3 +1,24 @@
+# [5.0.0](https://github.com/asifnawaz/skia-motion-agentic-cli/compare/v4.0.0...v5.0.0) (2026-12-13)
+
+
+* feat!: add Skia video tools and media-clock playback ([f42d899](https://github.com/asifnawaz/skia-motion-agentic-cli/commit/f42d899d2f1cbffd0bc263c258acb9112829e9b7))
+
+
+### BREAKING CHANGES
+
+* The CLI can write compact packs by default. Upgrade
+the runtime to play newly generated compact packs, or use
+--format=binary or --format=json for compatible drawing fields on 4.0.0.
+
+Files: no change. Existing .skmotion files play without migration.
+
+
+### Existing .skmotion files
+
+**No change.** Existing files play as before. No step is needed.
+
+* No change: add Skia video tools and media-clock playback (f42d899). Existing .skmotion files play without migration.
+
 # [4.0.0](https://github.com/asifnawaz/skia-motion-agentic-cli/compare/v3.6.4...v4.0.0) (2026-12-05)
 
 
